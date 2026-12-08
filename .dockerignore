@@ -1,0 +1,7 @@
+.venv/
+.sessions/
+__pycache__/
+tests/
+.git/
+*.pyc
+.DS_Store

@@ -1,0 +1,361 @@
+"""FastAPI server for the interactive PDF Text Editor with persistent sessions."""
+
+from __future__ import annotations
+
+import functools
+import json
+import re
+import os
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+from typing import Any, List, Optional
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from pdf_engine import (
+    apply_edits_to_pdf,
+    create_sample_pdf,
+    extract_page_spans,
+    find_text_in_pdf,
+    get_pdf_info,
+    render_page_png,
+    replace_text_in_pdf,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+SESSIONS_DIR = BASE_DIR / ".sessions"
+SESSIONS_DIR.mkdir(exist_ok=True)
+MAX_HISTORY = 20
+# Configurable through environment variables when deploying
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "50"))
+SESSION_TTL_HOURS = float(os.environ.get("SESSION_TTL_HOURS", "24"))
+CLEANUP_INTERVAL_SECONDS = 600
+
+# Serializes read-modify-write of a session so concurrent requests can't lose edits
+_SESSION_LOCK = threading.Lock()
+_last_cleanup = 0.0
+
+app = FastAPI(title="PDF Text Editor", version="2.0.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class EditItem(BaseModel):
+    action: str  # "edit" | "delete" | "add"
+    page_index: int
+    text: str = ""
+    orig_bbox: Optional[List[float]] = None
+    origin: Optional[List[float]] = None
+    x: float = 0.0
+    y: float = 0.0
+    dx: float = 0.0
+    dy: float = 0.0
+    size: float = 12.0
+    color: str = "#000000"
+    family: str = "sans"
+    bold: bool = False
+    italic: bool = False
+    original_font: Optional[str] = None
+    format_modified: bool = False
+    wrap: bool = False
+    box_width: Optional[float] = None
+    bg_color: Optional[str] = None
+    rotate: Optional[int] = None
+
+
+class ApplyEditsRequest(BaseModel):
+    edits: list[EditItem]
+
+
+class ReplaceRequest(BaseModel):
+    query: str
+    replacement: str
+    case_sensitive: bool = False
+
+
+def _locked(fn):
+    """Run a session-modifying endpoint while holding the session lock."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _SESSION_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _session_dir(doc_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{12}", doc_id):
+        raise HTTPException(status_code=400, detail="Invalid document ID")
+    return SESSIONS_DIR / doc_id
+
+
+def cleanup_expired_sessions(force: bool = False) -> int:
+    """Delete sessions untouched for SESSION_TTL_HOURS. Runs at most every 10 minutes."""
+    global _last_cleanup
+    now = time.time()
+    if not force and now - _last_cleanup < CLEANUP_INTERVAL_SECONDS:
+        return 0
+    _last_cleanup = now
+    cutoff = now - SESSION_TTL_HOURS * 3600
+    removed = 0
+    for sdir in SESSIONS_DIR.iterdir():
+        try:
+            if sdir.is_dir() and sdir.stat().st_mtime < cutoff:
+                shutil.rmtree(sdir, ignore_errors=True)
+                removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+# Remove sessions left over from before a restart
+cleanup_expired_sessions(force=True)
+
+
+async def _read_upload_limited(file: UploadFile) -> bytes:
+    """Read an upload, refusing anything larger than MAX_UPLOAD_MB."""
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File is too large (limit is {MAX_UPLOAD_MB:g} MB)",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _create_session(filename: str, pdf_bytes: bytes) -> dict[str, Any]:
+    cleanup_expired_sessions()
+    doc_id = uuid.uuid4().hex[:12]
+    sdir = _session_dir(doc_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "current.pdf").write_bytes(pdf_bytes)
+    (sdir / "meta.json").write_text(
+        json.dumps({"filename": filename, "history": []}),
+        encoding="utf-8",
+    )
+    info = get_pdf_info(pdf_bytes)
+    return {
+        "doc_id": doc_id,
+        "filename": filename,
+        "can_undo": False,
+        **info,
+    }
+
+
+def _load_session(doc_id: str) -> tuple[Path, dict[str, Any], bytes]:
+    sdir = _session_dir(doc_id)
+    meta_path = sdir / "meta.json"
+    pdf_path = sdir / "current.pdf"
+    if not meta_path.exists() or not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="Document session not found")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    try:
+        os.utime(sdir)  # mark as recently used so cleanup keeps it
+    except OSError:
+        pass
+    return sdir, meta, pdf_path.read_bytes()
+
+
+def _save_session_update(
+    sdir: Path, meta: dict[str, Any], old_bytes: bytes, new_bytes: bytes
+) -> None:
+    history: list[str] = meta.get("history", [])
+    snap_name = f"history_{uuid.uuid4().hex[:8]}.pdf"
+    (sdir / snap_name).write_bytes(old_bytes)
+    history.append(snap_name)
+
+    while len(history) > MAX_HISTORY:
+        oldest = history.pop(0)
+        oldest_path = sdir / oldest
+        if oldest_path.exists():
+            oldest_path.unlink()
+
+    meta["history"] = history
+    (sdir / "current.pdf").write_bytes(new_bytes)
+    (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.post("/api/upload")
+async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .pdf file")
+    pdf_bytes = await _read_upload_limited(file)
+    if not pdf_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF")
+    return _create_session(file.filename, pdf_bytes)
+
+
+@app.post("/api/sample")
+def load_sample_pdf() -> dict[str, Any]:
+    pdf_bytes = create_sample_pdf()
+    return _create_session("sample_proposal.pdf", pdf_bytes)
+
+
+@app.get("/api/doc/{doc_id}/info")
+def document_info(doc_id: str) -> dict[str, Any]:
+    _, meta, pdf_bytes = _load_session(doc_id)
+    info = get_pdf_info(pdf_bytes)
+    return {
+        "doc_id": doc_id,
+        "filename": meta["filename"],
+        "can_undo": len(meta.get("history", [])) > 0,
+        **info,
+    }
+
+
+@app.get("/api/doc/{doc_id}/page/{page_index}/image")
+def page_image(
+    doc_id: str,
+    page_index: int,
+    zoom: float = Query(default=2.0, ge=0.2, le=4.0),
+) -> Response:
+    _, _, pdf_bytes = _load_session(doc_id)
+    try:
+        png_bytes = render_page_png(pdf_bytes, page_index, zoom=zoom)
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/doc/{doc_id}/page/{page_index}/spans")
+def page_spans(doc_id: str, page_index: int) -> dict[str, Any]:
+    _, _, pdf_bytes = _load_session(doc_id)
+    try:
+        return extract_page_spans(pdf_bytes, page_index)
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/doc/{doc_id}/apply")
+@_locked
+def apply_edits(doc_id: str, payload: ApplyEditsRequest) -> dict[str, Any]:
+    sdir, meta, pdf_bytes = _load_session(doc_id)
+    if not payload.edits:
+        info = get_pdf_info(pdf_bytes)
+        return {
+            "doc_id": doc_id,
+            "filename": meta["filename"],
+            "can_undo": len(meta.get("history", [])) > 0,
+            **info,
+        }
+
+    updated_bytes = apply_edits_to_pdf(
+        pdf_bytes,
+        [item.model_dump() for item in payload.edits],
+    )
+    _save_session_update(sdir, meta, pdf_bytes, updated_bytes)
+    info = get_pdf_info(updated_bytes)
+    return {
+        "doc_id": doc_id,
+        "filename": meta["filename"],
+        "can_undo": len(meta.get("history", [])) > 0,
+        **info,
+    }
+
+
+@app.post("/api/doc/{doc_id}/undo")
+@_locked
+def undo_edits(doc_id: str) -> dict[str, Any]:
+    sdir, meta, _ = _load_session(doc_id)
+    history: list[str] = meta.get("history", [])
+    if not history:
+        raise HTTPException(status_code=400, detail="Nothing to undo")
+
+    snap_name = history.pop()
+    snap_path = sdir / snap_name
+    if not snap_path.exists():
+        raise HTTPException(status_code=404, detail="Undo snapshot missing")
+
+    restored_bytes = snap_path.read_bytes()
+    snap_path.unlink()
+    meta["history"] = history
+    (sdir / "current.pdf").write_bytes(restored_bytes)
+    (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    info = get_pdf_info(restored_bytes)
+    return {
+        "doc_id": doc_id,
+        "filename": meta["filename"],
+        "can_undo": len(history) > 0,
+        **info,
+    }
+
+
+@app.get("/api/doc/{doc_id}/find")
+def find_text(
+    doc_id: str,
+    q: str = Query(default=""),
+    case_sensitive: bool = Query(default=False),
+) -> dict[str, Any]:
+    _, _, pdf_bytes = _load_session(doc_id)
+    return find_text_in_pdf(pdf_bytes, q, case_sensitive=case_sensitive)
+
+
+@app.post("/api/doc/{doc_id}/replace")
+@_locked
+def replace_text(doc_id: str, payload: ReplaceRequest) -> dict[str, Any]:
+    sdir, meta, pdf_bytes = _load_session(doc_id)
+    updated_bytes, count = replace_text_in_pdf(
+        pdf_bytes,
+        payload.query,
+        payload.replacement,
+        case_sensitive=payload.case_sensitive,
+    )
+    if count > 0:
+        _save_session_update(sdir, meta, pdf_bytes, updated_bytes)
+
+    info = get_pdf_info(updated_bytes)
+    return {
+        "doc_id": doc_id,
+        "filename": meta["filename"],
+        "replaced_count": count,
+        "can_undo": len(meta.get("history", [])) > 0,
+        **info,
+    }
+
+
+@app.get("/api/doc/{doc_id}/download")
+def download_pdf(doc_id: str) -> Response:
+    _, meta, pdf_bytes = _load_session(doc_id)
+    out_name = f"edited_{meta['filename']}"
+    # HTTP headers must be latin-1: send an ASCII fallback plus the UTF-8 name (RFC 5987)
+    ascii_name = out_name.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(out_name)}"
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

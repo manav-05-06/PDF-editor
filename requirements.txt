@@ -1,0 +1,5 @@
+# Upper bounds = newest versions tested; raise them after re-running the tests.
+pymupdf>=1.24.0,<2.3
+fastapi>=0.110.0,<0.166
+uvicorn>=0.27.0,<0.57
+python-multipart>=0.0.9,<0.1

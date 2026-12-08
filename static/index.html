@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Text Editor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon">PDF</span>
+          <span class="brand-name">Text Editor</span>
+        </div>
+        <span id="doc-filename" class="doc-filename hidden"></span>
+      </div>
+
+      <div class="topbar-center">
+        <div class="mode-group hidden" id="mode-group">
+          <button id="mode-edit" class="mode-btn active" title="Click text to edit or drag to move">Edit Text</button>
+          <button id="mode-add" class="mode-btn" title="Click anywhere on page to add text">Add Text</button>
+        </div>
+        <button id="btn-find" class="btn btn-ghost hidden" title="Find & Replace (Cmd/Ctrl+F)">Find & Replace</button>
+      </div>
+
+      <div class="topbar-right">
+        <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
+        <button id="btn-upload" class="btn btn-secondary">Open PDF</button>
+        <button id="btn-sample" class="btn btn-secondary">Sample PDF</button>
+        <button id="btn-undo" class="btn btn-ghost hidden" disabled title="Undo last applied save (Cmd/Ctrl+Z)">Undo</button>
+        <button id="btn-discard" class="btn btn-ghost hidden" disabled title="Discard unapplied edits">Discard</button>
+        <button id="btn-apply" class="btn btn-primary hidden" disabled title="Apply changes (Cmd/Ctrl+S)">
+          Apply Changes <span id="pending-count" class="badge hidden">0</span>
+        </button>
+        <button id="btn-download" class="btn btn-success hidden">Download PDF</button>
+      </div>
+    </header>
+
+    <!-- Find & Replace Bar -->
+    <div id="find-bar" class="find-bar hidden">
+      <div class="format-group">
+        <label for="find-query">Find</label>
+        <input id="find-query" type="text" class="find-input" placeholder="Search text..." />
+        <span id="find-status" class="find-status"></span>
+      </div>
+      <div class="format-group">
+        <label for="find-replace">Replace</label>
+        <input id="find-replace" type="text" class="find-input" placeholder="Replacement..." />
+      </div>
+      <label class="checkbox-label">
+        <input id="find-case" type="checkbox" />
+        <span>Match case</span>
+      </label>
+      <button id="btn-replace-all" class="btn btn-primary">Replace All</button>
+      <button id="btn-find-close" class="btn btn-ghost">Close</button>
+    </div>
+
+    <!-- Formatting Bar -->
+    <div id="format-bar" class="format-bar hidden">
+      <div class="format-group">
+        <label for="prop-text">Text</label>
+        <input id="prop-text" type="text" class="prop-text-input" placeholder="Edit text..." />
+      </div>
+      <div class="format-divider"></div>
+      <div class="format-group">
+        <label for="prop-family">Font</label>
+        <select id="prop-family">
+          <option value="sans">Sans (Helvetica)</option>
+          <option value="serif">Serif (Times)</option>
+          <option value="mono">Mono (Courier)</option>
+        </select>
+        <input id="prop-size" type="number" min="4" max="144" step="0.5" title="Font size (pt)" />
+        <button id="prop-bold" class="toggle-btn" title="Bold"><strong>B</strong></button>
+        <button id="prop-italic" class="toggle-btn" title="Italic"><em>I</em></button>
+      </div>
+      <div class="format-divider"></div>
+      <div class="format-group">
+        <label for="prop-color">Color</label>
+        <input id="prop-color" type="color" value="#000000" title="Text color" />
+      </div>
+      <div class="format-group">
+        <label class="checkbox-label" title="Wrap long text inside the box width">
+          <input id="prop-wrap" type="checkbox" />
+          <span>Wrap</span>
+        </label>
+      </div>
+      <div class="format-group" id="bg-group">
+        <label class="checkbox-label" title="Fill original text area with a solid background color">
+          <input id="prop-bg-enabled" type="checkbox" />
+          <span>Cover Fill</span>
+        </label>
+        <input id="prop-bg-color" type="color" value="#ffffff" title="Background cover color" disabled />
+      </div>
+      <div class="format-divider"></div>
+      <button id="prop-delete" class="btn btn-danger-outline">Delete</button>
+    </div>
+
+    <!-- Main Content -->
+    <main class="workspace" id="workspace">
+      <!-- Empty State -->
+      <div id="empty-state" class="empty-state">
+        <div class="drop-zone" id="drop-zone">
+          <div class="drop-icon">📄</div>
+          <h1>Edit Text in Any PDF</h1>
+          <p>Drop a PDF file here, or click below to open one. Double-click any text to type directly on the page, or drag to reposition.</p>
+          <div class="empty-actions">
+            <button id="empty-upload" class="btn btn-primary btn-lg">Choose PDF File</button>
+            <button id="empty-sample" class="btn btn-secondary btn-lg">Try Sample PDF</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Editor View -->
+      <div id="editor-view" class="editor-view hidden">
+        <aside class="sidebar" id="page-sidebar">
+          <div class="sidebar-header">Pages</div>
+          <div class="page-list" id="page-list"></div>
+        </aside>
+
+        <section class="canvas-viewport" id="canvas-viewport">
+          <div class="page-stage" id="page-stage">
+            <img id="page-image" class="page-image" alt="PDF Page" draggable="false" />
+            <div id="overlay-layer" class="overlay-layer"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Floating Zoom & Status -->
+    <div id="zoom-controls" class="zoom-controls hidden">
+      <button id="zoom-out" class="zoom-btn" title="Zoom out">−</button>
+      <span id="zoom-label" class="zoom-label">125%</span>
+      <button id="zoom-in" class="zoom-btn" title="Zoom in">+</button>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
