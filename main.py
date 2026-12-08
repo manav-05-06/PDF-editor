@@ -189,6 +189,12 @@ def _save_session_update(
     (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health() -> dict[str, str]:
+    """Lightweight endpoint for uptime monitors (e.g. UptimeRobot)."""
+    return {"status": "ok"}
+
+
 @app.get("/")
 def serve_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
