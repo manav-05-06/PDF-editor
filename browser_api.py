@@ -1,6 +1,7 @@
 """The PDF operations the page offers, run in the visitor's browser by static/engine-worker.js.
 
-This module holds the PDF being edited; the worker keeps its earlier versions and saves them.
+This module holds the opened PDF, which never changes. The page keeps a list of the user's
+edits and sends them along whenever it needs a picture or the finished file.
 """
 
 from __future__ import annotations
@@ -15,12 +16,11 @@ from pdf_engine import (
     UnreadablePdfError,
     apply_edits_to_pdf,
     create_sample_pdf,
+    extract_all_spans,
     extract_page_spans,
-    find_text_in_pdf,
     get_pdf_info,
     open_uploaded_pdf,
     render_page_png,
-    replace_text_in_pdf,
 )
 from pdf_images import EditError, extract_page_images
 
@@ -28,7 +28,7 @@ _pdf = b""
 
 
 def _use(pdf_bytes: bytes, info: Optional[dict] = None) -> dict[str, Any]:
-    """Make this the PDF being edited. Returns its page info."""
+    """Make this the opened PDF. Returns its page info."""
     global _pdf
     info = info or get_pdf_info(pdf_bytes)  # first, so a bad file changes nothing
     _pdf = pdf_bytes
@@ -51,8 +51,8 @@ def _load(data: bytes) -> tuple:
     return _use(data), None
 
 
-def _page_image(_data: bytes, page: int, zoom: float) -> tuple:
-    return {}, render_page_png(_pdf, page, zoom=min(max(zoom, 0.2), 4.0))
+def _page_image(_data: bytes, page: int, zoom: float, edits: Optional[list] = None) -> tuple:
+    return {}, render_page_png(_pdf, page, min(max(zoom, 0.2), 4.0), _engine_edits(edits))
 
 
 def _page_contents(_data: bytes, page: int) -> tuple:
@@ -65,31 +65,27 @@ def _page_contents(_data: bytes, page: int) -> tuple:
     return contents, None
 
 
-def _engine_edit(edit: dict[str, Any]) -> dict[str, Any]:
-    """Decode the edit's new picture, if it has one."""
-    edit = dict(edit)
-    picture = edit.pop("image_data", None)
-    if picture:
-        try:
-            edit["image_bytes"] = base64.b64decode(picture, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise EditError("That image could not be read.") from exc
-    return edit
+def _all_spans(_data: bytes) -> tuple:
+    return extract_all_spans(_pdf), None
 
 
-def _apply(_data: bytes, edits: list) -> tuple:
-    pdf_bytes = apply_edits_to_pdf(_pdf, [_engine_edit(edit) for edit in edits])
-    return _use(pdf_bytes), pdf_bytes
+def _export(_data: bytes, edits: Optional[list] = None) -> tuple:
+    return {}, apply_edits_to_pdf(_pdf, _engine_edits(edits)) if edits else _pdf
 
 
-def _replace(_data: bytes, query: str, replacement: str, case_sensitive: bool = False) -> tuple:
-    pdf_bytes, count = replace_text_in_pdf(_pdf, query, replacement, case_sensitive=case_sensitive)
-    info = _use(pdf_bytes)
-    return {**info, "replaced_count": count}, pdf_bytes if count else None
-
-
-def _find(_data: bytes, query: str, case_sensitive: bool = False) -> tuple:
-    return find_text_in_pdf(_pdf, query, case_sensitive=case_sensitive), None
+def _engine_edits(edits: Optional[list]) -> list:
+    """Decode the new pictures in the page's edits."""
+    decoded = []
+    for edit in edits or []:
+        edit = dict(edit)
+        picture = edit.pop("image_data", None)
+        if picture:
+            try:
+                edit["image_bytes"] = base64.b64decode(picture, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise EditError("That image could not be read.") from exc
+        decoded.append(edit)
+    return decoded
 
 
 # Each returns (result, new file or None)
@@ -99,9 +95,8 @@ OPERATIONS = {
     "load": _load,
     "page_image": _page_image,
     "page_contents": _page_contents,
-    "apply": _apply,
-    "replace": _replace,
-    "find": _find,
+    "all_spans": _all_spans,
+    "export": _export,
 }
 
 

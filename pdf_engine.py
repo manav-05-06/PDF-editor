@@ -231,6 +231,27 @@ def _insert_unicode_text(
     return spare_height >= 0
 
 
+def _wrap_lines(lines: list[str], font: fitz.Font, size: float, width: float) -> list[str]:
+    """Break lines between words, or inside a word that is wider than a whole line."""
+    def fits(text: str) -> bool:
+        return font.text_length(text.rstrip(), size) <= width
+
+    wrapped = []
+    for text in lines:
+        line = ""
+        for word in re.findall(r"\s*\S+\s*?|\s+$", text):
+            if line and not fits(line + word):
+                wrapped.append(line.rstrip())
+                line, word = "", word.lstrip()
+            while len(word) > 1 and not fits(word):
+                cut = next(n for n in range(len(word) - 1, 0, -1) if n == 1 or fits(word[:n]))
+                wrapped.append(word[:cut])
+                word = word[cut:]
+            line += word
+        wrapped.append(line.rstrip())
+    return wrapped
+
+
 def _does_not_fit(text: str, page: fitz.Page) -> EditError:
     snippet = " ".join(text.split())
     if len(snippet) > 30:
@@ -290,12 +311,22 @@ def get_pdf_info(pdf_bytes: bytes) -> dict[str, Any]:
         doc.close()
 
 
-def render_page_png(pdf_bytes: bytes, page_index: int, zoom: float = 2.0) -> bytes:
-    """Render a single PDF page to PNG bytes at the given zoom factor."""
+def render_page_png(
+    pdf_bytes: bytes,
+    page_index: int,
+    zoom: float = 2.0,
+    edits: list[dict[str, Any]] | None = None,
+) -> bytes:
+    """Render a page to PNG bytes at the given zoom factor.
+
+    `edits` shows the page as it would look with them, without changing the PDF.
+    """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
         if page_index < 0 or page_index >= len(doc):
             raise IndexError(f"Page index {page_index} out of range (0..{len(doc) - 1})")
+        if edits:
+            _edit_document(doc, edits)
         page = doc[page_index]
         matrix = fitz.Matrix(zoom, zoom)
         pix = page.get_pixmap(matrix=matrix, alpha=False)
@@ -350,7 +381,7 @@ def extract_page_spans(pdf_bytes: bytes, page_index: int) -> dict[str, Any]:
         doc.close()
 
 
-def _all_page_spans(pdf_bytes: bytes) -> list[dict[str, Any]]:
+def extract_all_spans(pdf_bytes: bytes) -> list[dict[str, Any]]:
     """Spans for every page, opening the document only once."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
@@ -408,6 +439,7 @@ def _page_spans(page: fitz.Page, page_index: int) -> dict[str, Any]:
         "page_index": page_index,
         "width": round(rect.width, 2),
         "height": round(rect.height, 2),
+        "rotation": page.rotation,
         "spans": spans,
     }
 
@@ -418,164 +450,154 @@ def apply_edits_to_pdf(pdf_bytes: bytes, edits: list[dict[str, Any]]) -> bytes:
     Raises EditError, leaving nothing half-applied, if an edit cannot be carried out.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    used_custom_font = False
     try:
-        edits_by_page: dict[int, list[dict[str, Any]]] = {}
-        for edit in edits:
-            p_idx = int(edit.get("page_index", 0))
-            edits_by_page.setdefault(p_idx, []).append(edit)
-
-        for page_index, page_edits in edits_by_page.items():
-            if page_index < 0 or page_index >= len(doc):
-                continue
-            page = doc[page_index]
-
-            # Images first: they are looked up by their position in the page's original
-            # instructions, which the text edits below rewrite.
-            image_edits = [e for e in page_edits if e.get("action") in IMAGE_ACTIONS]
-            if image_edits:
-                edit_page_images(page, image_edits)
-
-            # All coordinates from the browser are display coordinates (page as shown,
-            # after /Rotate). PyMuPDF wants unrotated page coordinates, so convert.
-            derot = page.derotation_matrix
-
-            # Step 1: Redact original text for modified/deleted/moved spans
-            has_redactions = False
-            for edit in page_edits:
-                action = edit.get("action")
-                if action in ("edit", "delete") and edit.get("orig_bbox"):
-                    x0, y0, x1, y1 = [float(v) for v in edit["orig_bbox"]]
-                    # shrink a little across the text line so neighbouring lines survive
-                    if int(edit.get("rotate") or page.rotation) % 180 == page.rotation % 180:
-                        if (y1 - y0) > 4.0:
-                            y0 += 0.5
-                            y1 -= 0.5
-                    elif (x1 - x0) > 4.0:
-                        x0 += 0.5
-                        x1 -= 0.5
-                    redact_rect = _display_rect_to_page(page, fitz.Rect(x0, y0, x1, y1))
-                    bg = edit.get("bg_color")
-                    fill = hex_to_rgb_tuple(bg) if bg else False
-                    page.add_redact_annot(redact_rect, fill=fill)
-                    has_redactions = True
-
-            if has_redactions:
-                page.apply_redactions(
-                    images=fitz.PDF_REDACT_IMAGE_NONE,
-                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                )
-
-            # Step 2: Insert updated and newly added text
-            for edit in page_edits:
-                action = edit.get("action")
-                if action not in ("edit", "add"):
-                    continue
-                text = edit.get("text", "")
-                if not text:
-                    continue
-
-                size = max(4.0, float(edit.get("size", 12.0)))
-                color_hex = edit.get("color", "#000000") or "#000000"
-                color = hex_to_rgb_tuple(color_hex)
-                family = edit.get("family", "sans")
-                bold = bool(edit.get("bold", False))
-                italic = bool(edit.get("italic", False))
-                dx = float(edit.get("dx", 0.0))
-                dy = float(edit.get("dy", 0.0))
-                wrap = bool(edit.get("wrap", False))
-                box_width = edit.get("box_width")
-                # Existing text keeps its own direction; new text reads upright on screen.
-                rotate = edit.get("rotate")
-                rotate = page.rotation if rotate is None or action == "add" else int(rotate)
-
-                if action == "edit":
-                    origin = edit.get("origin")
-                    orig_bbox = edit.get("orig_bbox")
-                    if origin and len(origin) == 2:
-                        base_x = float(origin[0]) + dx
-                        base_y = float(origin[1]) + dy
-                    elif orig_bbox:
-                        base_x = float(orig_bbox[0]) + dx
-                        base_y = float(orig_bbox[3]) - size * 0.15 + dy
-                    else:
-                        base_x = float(edit.get("x", 50.0))
-                        base_y = float(edit.get("y", 50.0))
-                    top_y = (float(orig_bbox[1]) + dy) if orig_bbox else (base_y - size * 0.85)
-                else:
-                    base_x = float(edit.get("x", 50.0))
-                    top_y = float(edit.get("y", 50.0))
-                    base_y = top_y + size * 0.85
-
-                if wrap:
-                    avail_w = float(box_width) if box_width else max(120.0, page.rect.width - base_x - 36.0)
-                else:
-                    avail_w = max(page.rect.width - base_x, 50.0)
-
-                lines = text.splitlines() or [text]
-                line_height = size * 1.2
-                last_line_y = base_y + (len(lines) - 1) * line_height
-                if base_y < page.rect.height < last_line_y:
-                    raise _does_not_fit(text, page)
-
-                fontname, fontfile = resolve_font(
-                    edit.get("original_font"), family, bold, italic,
-                    use_original_font=not bool(edit.get("format_modified", False)),
-                )
-
-                if needs_html_engine(text, fontfile):
-                    # €, ₹, Hindi and other scripts: HTML engine with Noto fallback fonts + shaping
-                    html_top = base_y - size * HTML_BASELINE_RATIO
-                    html_bottom = page.rect.height
-                    if not wrap:
-                        # room for taller scripts; the lines were checked against the page above
-                        html_bottom = max(html_bottom, last_line_y + len(lines) * size)
-                    box = fitz.Rect(base_x - HTML_LEFT_INSET, html_top, base_x + avail_w, html_bottom)
-                    if box.is_empty or not _insert_unicode_text(
-                        page, box, text, size, color_hex, family, bold, italic, wrap, rotate
-                    ):
-                        raise _does_not_fit(text, page)
-                    continue
-
-                if fontfile:
-                    used_custom_font = True
-
-                if wrap:
-                    tb_rect = fitz.Rect(base_x, top_y, base_x + avail_w, page.rect.height)
-                    if tb_rect.is_empty:
-                        raise _does_not_fit(text, page)
-                    spare_height = page.insert_textbox(
-                        _display_rect_to_page(page, tb_rect),
-                        text,
-                        fontname=fontname,
-                        fontfile=fontfile,
-                        fontsize=size,
-                        color=color,
-                        rotate=rotate,
-                    )
-                    if spare_height < 0:  # PyMuPDF draws nothing at all in this case
-                        raise _does_not_fit(text, page)
-                else:
-                    for line_idx, line_text in enumerate(lines):
-                        if not line_text:
-                            continue
-                        pt = fitz.Point(base_x, base_y + line_idx * line_height) * derot
-                        page.insert_text(
-                            pt,
-                            line_text,
-                            fontname=fontname,
-                            fontfile=fontfile,
-                            fontsize=size,
-                            color=color,
-                            rotate=rotate,
-                        )
-
-        if used_custom_font:
+        if _edit_document(doc, edits):
             doc.subset_fonts()
-
         return doc.tobytes(garbage=3, deflate=True)
     finally:
         doc.close()
+
+
+def _edit_document(doc: fitz.Document, edits: list[dict[str, Any]]) -> bool:
+    """Carry out edits on an open document. Returns whether font files were embedded."""
+    used_custom_font = False
+    edits_by_page: dict[int, list[dict[str, Any]]] = {}
+    for edit in edits:
+        p_idx = int(edit.get("page_index", 0))
+        edits_by_page.setdefault(p_idx, []).append(edit)
+
+    for page_index, page_edits in edits_by_page.items():
+        if page_index < 0 or page_index >= len(doc):
+            continue
+        page = doc[page_index]
+
+        # Images first: they are looked up by their position in the page's original
+        # instructions, which the text edits below rewrite.
+        image_edits = [e for e in page_edits if e.get("action") in IMAGE_ACTIONS]
+        if image_edits:
+            edit_page_images(page, image_edits)
+
+        # All coordinates from the browser are display coordinates (page as shown,
+        # after /Rotate). PyMuPDF wants unrotated page coordinates, so convert.
+        derot = page.derotation_matrix
+
+        # Step 1: Redact original text for modified/deleted/moved spans
+        has_redactions = False
+        for edit in page_edits:
+            action = edit.get("action")
+            if action in ("edit", "delete") and edit.get("orig_bbox"):
+                x0, y0, x1, y1 = [float(v) for v in edit["orig_bbox"]]
+                # shrink a little across the text line so neighbouring lines survive
+                if int(edit.get("rotate") or page.rotation) % 180 == page.rotation % 180:
+                    if (y1 - y0) > 4.0:
+                        y0 += 0.5
+                        y1 -= 0.5
+                elif (x1 - x0) > 4.0:
+                    x0 += 0.5
+                    x1 -= 0.5
+                redact_rect = _display_rect_to_page(page, fitz.Rect(x0, y0, x1, y1))
+                bg = edit.get("bg_color")
+                fill = hex_to_rgb_tuple(bg) if bg else False
+                page.add_redact_annot(redact_rect, fill=fill)
+                has_redactions = True
+
+        if has_redactions:
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+            )
+
+        # Step 2: Insert updated and newly added text
+        for edit in page_edits:
+            action = edit.get("action")
+            if action not in ("edit", "add"):
+                continue
+            text = edit.get("text", "")
+            if not text:
+                continue
+
+            size = max(4.0, float(edit.get("size", 12.0)))
+            color_hex = edit.get("color", "#000000") or "#000000"
+            color = hex_to_rgb_tuple(color_hex)
+            family = edit.get("family", "sans")
+            bold = bool(edit.get("bold", False))
+            italic = bool(edit.get("italic", False))
+            dx = float(edit.get("dx", 0.0))
+            dy = float(edit.get("dy", 0.0))
+            wrap = bool(edit.get("wrap", False))
+            box_width = edit.get("box_width")
+            # Existing text keeps its own direction; new text reads upright on screen.
+            rotate = edit.get("rotate")
+            rotate = page.rotation if rotate is None or action == "add" else int(rotate)
+
+            if action == "edit":
+                origin = edit.get("origin")
+                orig_bbox = edit.get("orig_bbox")
+                if origin and len(origin) == 2:
+                    base_x = float(origin[0]) + dx
+                    base_y = float(origin[1]) + dy
+                elif orig_bbox:
+                    base_x = float(orig_bbox[0]) + dx
+                    base_y = float(orig_bbox[3]) - size * 0.15 + dy
+                else:
+                    base_x = float(edit.get("x", 50.0))
+                    base_y = float(edit.get("y", 50.0))
+            else:
+                base_x = float(edit.get("x", 50.0))
+                base_y = float(edit.get("y", 50.0)) + size * 0.85
+
+            if wrap:
+                avail_w = float(box_width) if box_width else max(120.0, page.rect.width - base_x - 36.0)
+            else:
+                avail_w = max(page.rect.width - base_x, 50.0)
+
+            fontname, fontfile = resolve_font(
+                edit.get("original_font"), family, bold, italic,
+                use_original_font=not bool(edit.get("format_modified", False)),
+            )
+            use_html = needs_html_engine(text, fontfile)
+
+            lines = text.splitlines() or [text]
+            if wrap and not use_html:  # the HTML engine wraps by itself
+                font = _load_font(fontfile) if fontfile else fitz.Font(fontname)
+                lines = _wrap_lines(lines, font, size, avail_w)
+            line_height = size * 1.2
+            last_line_y = base_y + (len(lines) - 1) * line_height
+            if base_y < page.rect.height < last_line_y:
+                raise _does_not_fit(text, page)
+
+            if use_html:
+                # €, ₹, Hindi and other scripts: HTML engine with Noto fallback fonts + shaping
+                html_top = base_y - size * HTML_BASELINE_RATIO
+                html_bottom = page.rect.height
+                if not wrap:
+                    # room for taller scripts; the lines were checked against the page above
+                    html_bottom = max(html_bottom, last_line_y + len(lines) * size)
+                box = fitz.Rect(base_x - HTML_LEFT_INSET, html_top, base_x + avail_w, html_bottom)
+                if box.is_empty or not _insert_unicode_text(
+                    page, box, text, size, color_hex, family, bold, italic, wrap, rotate
+                ):
+                    raise _does_not_fit(text, page)
+                continue
+
+            if fontfile:
+                used_custom_font = True
+
+            for line_idx, line_text in enumerate(lines):
+                if not line_text:
+                    continue
+                pt = fitz.Point(base_x, base_y + line_idx * line_height) * derot
+                page.insert_text(
+                    pt,
+                    line_text,
+                    fontname=fontname,
+                    fontfile=fontfile,
+                    fontsize=size,
+                    color=color,
+                    rotate=rotate,
+                )
+
+    return used_custom_font
 
 
 def find_text_in_pdf(
@@ -586,7 +608,7 @@ def find_text_in_pdf(
         return {"total_matches": 0, "matches": []}
 
     matches: list[dict[str, Any]] = []
-    for page_index, page_data in enumerate(_all_page_spans(pdf_bytes)):
+    for page_index, page_data in enumerate(extract_all_spans(pdf_bytes)):
         for span in page_data["spans"]:
             haystack = span["text"] if case_sensitive else span["text"].lower()
             needle = query if case_sensitive else query.lower()
@@ -614,7 +636,7 @@ def replace_text_in_pdf(
     replaced_count = 0
     pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
 
-    for page_index, page_data in enumerate(_all_page_spans(pdf_bytes)):
+    for page_index, page_data in enumerate(extract_all_spans(pdf_bytes)):
         for span in page_data["spans"]:
             new_text, count = pattern.subn(lambda _m: replacement, span["text"])
             if count > 0:

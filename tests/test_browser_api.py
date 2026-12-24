@@ -19,6 +19,12 @@ def texts(page=0):
     return [span["text"] for span in call("page_contents", page=page)[0]["spans"]]
 
 
+def picture():
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+    pix.clear_with(90)
+    return base64.b64encode(pix.tobytes("png")).decode()
+
+
 class TestBrowserApi(unittest.TestCase):
     def setUp(self) -> None:
         self.info, _, self.sample = call("sample")
@@ -30,43 +36,41 @@ class TestBrowserApi(unittest.TestCase):
         self.assertIsNone(error)
         self.assertTrue(png.startswith(b"\x89PNG"))
 
-    def test_replace_then_load_earlier_version(self) -> None:
-        result, _, changed = call("replace", query="acme", replacement="OMEGA")
-        self.assertEqual(result["replaced_count"], 1)
-        self.assertIn("OMEGA STUDIO", texts())
-        self.assertNotEqual(changed, self.sample)
-        call("load", self.sample)  # what undo does
-        self.assertIn("ACME STUDIO", texts())
-
-    def test_replace_without_matches_makes_no_new_version(self) -> None:
-        result, _, file = call("replace", query="not in there", replacement="x")
-        self.assertEqual(result["replaced_count"], 0)
-        self.assertIsNone(file)
-
-    def test_apply_text_and_picture(self) -> None:
-        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
-        pix.clear_with(90)
-        picture = base64.b64encode(pix.tobytes("png")).decode()
-        _, error, file = call("apply", edits=[
+    def test_page_image_shows_edits_exactly_as_the_download_does(self) -> None:
+        span = call("page_contents", page=0)[0]["spans"][0]
+        image = {"action": "add_image", "page_index": 0, "bbox": [60, 640, 160, 740], "image_data": picture()}
+        edits = [
+            {"action": "edit", "page_index": 0, "text": "OMEGA", "orig_bbox": span["bbox"],
+             "origin": span["origin"], "size": span["size"], "color": "#ffffff", "dx": 20, "rotate": span["rotate"]},
             {"action": "add", "page_index": 0, "text": "नमस्ते ₹500", "x": 60, "y": 600, "size": 14},
-            {"action": "add_image", "page_index": 0, "bbox": [60, 640, 160, 740], "image_data": picture},
-        ])
+            image,
+        ]
+        plain = call("page_image", page=0, zoom=1)[2]
+        preview = call("page_image", page=0, zoom=1, edits=edits)[2]
+        _, error, file = call("export", edits=edits)
         self.assertIsNone(error)
-        self.assertTrue(file.startswith(b"%PDF"))
+        self.assertNotEqual(preview, plain)
+        self.assertEqual(call("page_image", page=0, zoom=1)[2], plain)  # the open PDF did not change
+
+        call("load", file)
+        self.assertEqual(call("page_image", page=0, zoom=1)[2], preview)
         contents = call("page_contents", page=0)[0]
-        self.assertIn("₹", " ".join(span["text"] for span in contents["spans"]))
+        self.assertIn("₹", " ".join(texts()))
+        self.assertIn("OMEGA", texts())
         self.assertEqual(len(contents["images"]), 1)
 
-    def test_failed_edit_changes_nothing(self) -> None:
+    def test_export_without_edits_is_the_original_file(self) -> None:
+        self.assertEqual(call("export", edits=[])[2], self.sample)
+
+    def test_impossible_edits_are_explained(self) -> None:
         for edit in (
             {"action": "add", "page_index": 0, "text": "a\n" * 80, "x": 60, "y": 600, "size": 14},
             {"action": "add_image", "page_index": 0, "bbox": [0, 0, 50, 50], "image_data": "not base64!"},
         ):
-            before = texts()
-            _, error, file = call("apply", edits=[edit])
-            self.assertTrue(error["message"])
-            self.assertIsNone(file)
-            self.assertEqual(texts(), before)
+            for op, args in (("export", {}), ("page_image", {"page": 0, "zoom": 1})):
+                _, error, file = call(op, edits=[edit], **args)
+                self.assertTrue(error["message"])
+                self.assertIsNone(file)
 
     def test_bad_files_are_refused_and_leave_the_open_document(self) -> None:
         for data in (b"hello", b"%PDF-1.7 garbage"):
@@ -86,9 +90,10 @@ class TestBrowserApi(unittest.TestCase):
         self.assertEqual(info["page_count"], 2)
         self.assertFalse(fitz.open(stream=unlocked, filetype="pdf").needs_pass)
 
-    def test_find(self) -> None:
-        self.assertEqual(call("find", query="acme")[0]["total_matches"], 1)
-        self.assertEqual(call("find", query="acme", case_sensitive=True)[0]["total_matches"], 0)
+    def test_all_spans_match_each_page(self) -> None:
+        pages = call("all_spans")[0]
+        self.assertEqual([p["spans"] for p in pages],
+                         [call("page_contents", page=i)[0]["spans"] for i in range(2)])
 
 
 if __name__ == "__main__":

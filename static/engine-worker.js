@@ -8,7 +8,6 @@ const PYMUPDF_URL =
 const PYMUPDF_HASH = "sha256-LhtXTA/SyyOAIQM/08D5xDiIFmON8GTkv7VtnYFzbcg=";
 const ENGINE_FILES = ["pdf_engine.py", "pdf_images.py", "browser_api.py"];
 
-const MAX_UNDO = 20;
 const KEEP_DAYS = 7; // documents unused this long are removed from the browser
 
 class UserError extends Error {
@@ -63,7 +62,7 @@ async function python(op, args = {}, data = new Uint8Array()) {
   } catch (error) {
     if (error.name === "PythonError") throw error;
     console.error(error); // Python itself stopped, and can't be used again
-    throw new UserError("The editor stopped working. Reload the page to continue from your last applied change.");
+    throw new UserError("The editor stopped working. Reload the page to continue; your changes are saved.");
   }
   const { result, error } = JSON.parse(reply[0]);
   if (error) throw new UserError(error.message, error.code);
@@ -71,7 +70,8 @@ async function python(op, args = {}, data = new Uint8Array()) {
 }
 
 // ---------- browser storage ----------
-// "docs" holds { id, filename, keys, usedAt }; "files" holds each version, oldest first in `keys`
+// "docs" holds { id, filename, keys, usedAt, history }; "files" holds the PDFs. The last of
+// `keys` is the document's file. `history` is the user's changes, as the page sent them.
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -115,41 +115,29 @@ async function removeOldDocuments(db) {
 
 // ---------- the open document ----------
 
-let doc = null; // { id, filename, versions: [{ key, file }] }, newest version last
+let doc = null; // { id, filename, key, file }
 
-const newVersion = (bytes) => ({
-  key: crypto.randomUUID(),
-  file: new Blob([bytes], { type: "application/pdf" }),
-});
-
-// Save the document after `added` joined and `removed` left its versions. Editing carries on
-// if the browser refuses (storage full or blocked), but the user is told.
-async function describe(info, added = [], removed = []) {
-  let saved = true;
+// Returns false if the browser refuses (storage full or blocked); editing carries on without it
+async function save(history, file) {
   try {
     await store((docs, files) => {
-      added.forEach(({ key, file }) => files.put(file, key));
-      removed.forEach(({ key }) => files.delete(key));
-      docs.put({ id: doc.id, filename: doc.filename, keys: doc.versions.map((v) => v.key), usedAt: Date.now() });
+      if (file) files.put(file, doc.key);
+      docs.put({ id: doc.id, filename: doc.filename, keys: [doc.key], usedAt: Date.now(), history });
     });
+    return true;
   } catch (error) {
     console.warn("Browser storage:", error);
-    saved = false;
+    return false;
   }
-  return { ...info, doc_id: doc.id, filename: doc.filename, can_undo: doc.versions.length > 1, saved };
 }
 
-function begin(filename, info, bytes) {
-  doc = { id: crypto.randomUUID(), filename, versions: [newVersion(bytes)] };
-  return describe(info, doc.versions);
-}
+const pdfFile = (bytes) => new Blob([bytes], { type: "application/pdf" });
 
-async function change(op, args) {
-  const [info, bytes] = await python(op, args);
-  if (!bytes) return describe(info);
-  const version = newVersion(bytes);
-  doc.versions.push(version);
-  return describe(info, [version], doc.versions.splice(0, doc.versions.length - MAX_UNDO - 1));
+async function begin(filename, info, bytes) {
+  const file = pdfFile(bytes);
+  doc = { id: crypto.randomUUID(), filename, key: crypto.randomUUID(), file };
+  const saved = await save(null, file);
+  return { ...info, doc_id: doc.id, filename, history: null, saved };
 }
 
 const operations = {
@@ -171,22 +159,17 @@ const operations = {
   async restore({ id }) {
     const tx = (await database).transaction(["docs", "files"]);
     const found = await done(tx.objectStore("docs").get(id));
-    const files = found ? await Promise.all(found.keys.map((key) => done(tx.objectStore("files").get(key)))) : [];
-    if (!files.length || files.includes(undefined)) throw new UserError("Document not found", "not_found");
-    const versions = files.map((file, i) => ({ key: found.keys[i], file }));
-    const [info] = await python("load", {}, new Uint8Array(await files.at(-1).arrayBuffer()));
-    doc = { id, filename: found.filename, versions };
-    return describe(info);
+    const key = found?.keys.at(-1);
+    const file = key && (await done(tx.objectStore("files").get(key)));
+    if (!file) throw new UserError("Document not found", "not_found");
+    const [info] = await python("load", {}, new Uint8Array(await file.arrayBuffer()));
+    doc = { id, filename: found.filename, key, file };
+    const history = found.history || null;
+    return { ...info, doc_id: id, filename: doc.filename, history, saved: await save(history) };
   },
 
-  apply: (args) => change("apply", args),
-  replace: (args) => change("replace", args),
-
-  async undo() {
-    if (doc.versions.length < 2) throw new UserError("Nothing to undo");
-    const [info] = await python("load", {}, new Uint8Array(await doc.versions.at(-2).file.arrayBuffer()));
-    return describe(info, [], [doc.versions.pop()]);
-  },
+  // The id guards against saving one document's changes to another
+  save: async ({ id, history }) => id === doc?.id && save(history),
 
   async page_image(args) {
     const [, png] = await python("page_image", args);
@@ -194,8 +177,8 @@ const operations = {
   },
 
   page_contents: async (args) => (await python("page_contents", args))[0],
-  find: async (args) => (await python("find", args))[0],
-  current_file: async () => doc.versions.at(-1).file,
+  all_spans: async () => (await python("all_spans"))[0],
+  export: async (args) => pdfFile((await python("export", args))[1]),
 };
 
 // One request at a time, in order

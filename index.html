@@ -3,169 +3,161 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PDF Text Editor</title>
-  <link rel="stylesheet" href="static/styles.css?v=3.0" />
+  <title>PDF Editor</title>
+  <meta name="description" content="Edit the text and images in any PDF, free, without uploading it." />
+  <link rel="stylesheet" href="static/styles.css?v=4.0" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Bar -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand">
-          <span class="brand-icon">PDF</span>
-          <span class="brand-name">Text Editor</span>
+  <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+    <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9 19h6" /></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m4 18 5-5 4 4 3-3 4 4" /></symbol>
+    <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4" /><rect x="8" y="8" width="8" height="8" rx="1" /></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5 4 9l4 4M4 9h10a5.5 5.5 0 0 1 0 11h-3" /></symbol>
+    <symbol id="i-redo" viewBox="0 0 24 24"><path d="m16 5 4 4-4 4M20 9H10a5.5 5.5 0 0 0 0 11h3" /></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v2M3 18l3-8h16l-3 8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" /></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14" /></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" /></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 9h15l-4-4M20 15H5l4 4" /></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M6 12h12" /></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M6 12h12M12 6v12" /></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" /></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 3v5h5M9 13h6M9 17h4" /></symbol>
+  </svg>
+
+  <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
+  <input type="file" id="image-input" accept="image/*" hidden />
+
+  <header class="topbar">
+    <div class="topbar-start">
+      <span class="brand"><span class="brand-icon">PDF</span><span class="brand-name">Editor</span></span>
+      <div id="doc-info" class="doc-info hidden">
+        <span id="doc-filename" class="doc-filename"></span>
+        <span id="save-status" class="save-status" role="status"></span>
+      </div>
+    </div>
+
+    <div id="tools" class="tools hidden" role="toolbar" aria-label="Tools">
+      <button id="tool-text" class="tool" aria-pressed="false" title="Add text: then click where you want it"><svg class="icon"><use href="#i-text" /></svg><span>Add text</span></button>
+      <button id="tool-image" class="tool" title="Add a picture to this page"><svg class="icon"><use href="#i-image" /></svg><span>Add image</span></button>
+      <button id="tool-images" class="tool" aria-pressed="false" title="Outline every image, and click images even where text covers them"><svg class="icon"><use href="#i-outline" /></svg><span>Edit images</span></button>
+      <button id="tool-find" class="tool" aria-pressed="false" title="Find and replace (Ctrl/Cmd+F)"><svg class="icon"><use href="#i-search" /></svg><span>Find &amp; replace</span></button>
+    </div>
+
+    <div id="doc-actions" class="topbar-end hidden">
+      <button id="btn-undo" class="icon-btn" title="Undo (Ctrl/Cmd+Z)" aria-label="Undo" disabled><svg class="icon"><use href="#i-undo" /></svg></button>
+      <button id="btn-redo" class="icon-btn" title="Redo (Ctrl/Cmd+Shift+Z)" aria-label="Redo" disabled><svg class="icon"><use href="#i-redo" /></svg></button>
+      <button id="btn-open" class="icon-btn" title="Open another PDF" aria-label="Open another PDF"><svg class="icon"><use href="#i-open" /></svg></button>
+      <button id="btn-download" class="btn btn-primary" title="Download the edited PDF (Ctrl/Cmd+S)"><svg class="icon"><use href="#i-download" /></svg><span>Download</span></button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Start screen -->
+    <div id="home" class="home">
+      <div class="drop-zone">
+        <svg class="drop-icon icon"><use href="#i-file" /></svg>
+        <h1>Edit any PDF</h1>
+        <p>Drop a PDF here, or choose one from your device.</p>
+        <button id="home-open" class="btn btn-primary btn-lg">Choose a PDF</button>
+        <button id="home-sample" class="link-btn">or try a sample PDF</button>
+        <p id="home-status" class="home-status" role="status">Getting the editor ready… The first visit downloads about 25 MB.</p>
+      </div>
+      <ol class="steps">
+        <li><strong>Open</strong> your PDF</li>
+        <li><strong>Click</strong> any text to change it</li>
+        <li><strong>Download</strong> the new PDF</li>
+      </ol>
+      <p class="privacy-note"><svg class="icon"><use href="#i-lock" /></svg>Your PDF stays on this device. It is never uploaded.</p>
+    </div>
+
+    <!-- Editor -->
+    <div id="editor" class="editor hidden">
+      <nav id="sidebar" class="sidebar" aria-label="Pages"></nav>
+      <div id="viewport" class="viewport"><div id="pages" class="pages"></div></div>
+
+      <div id="find-panel" class="find-panel hidden" role="dialog" aria-label="Find and replace">
+        <div class="find-row">
+          <input id="find-query" type="text" placeholder="Find" aria-label="Find" autocomplete="off" />
+          <button id="find-prev" class="icon-btn" title="Previous match" aria-label="Previous match"><svg class="icon"><use href="#i-up" /></svg></button>
+          <button id="find-next" class="icon-btn" title="Next match (Enter)" aria-label="Next match"><svg class="icon"><use href="#i-down" /></svg></button>
+          <button id="find-close" class="icon-btn" title="Close" aria-label="Close"><svg class="icon"><use href="#i-close" /></svg></button>
         </div>
-        <span id="doc-filename" class="doc-filename hidden"></span>
-      </div>
-
-      <div class="topbar-center">
-        <div class="mode-group hidden" id="mode-group">
-          <button id="mode-edit" class="mode-btn active" title="Click text or an image to edit it, drag to move">Edit</button>
-          <button id="mode-images" class="mode-btn" title="Outline every image, and click images even where text covers them">Images</button>
-          <button id="mode-add" class="mode-btn" title="Click anywhere on page to add text">Add Text</button>
+        <input id="find-replacement" type="text" placeholder="Replace with" aria-label="Replace with" autocomplete="off" />
+        <div class="find-row">
+          <label class="check"><input id="find-case" type="checkbox" />Match case</label>
+          <span id="find-status" class="find-status" role="status"></span>
         </div>
-        <button id="btn-add-image" class="btn btn-ghost hidden" title="Place a picture on this page">Add Image</button>
-        <button id="btn-find" class="btn btn-ghost hidden" title="Find & Replace (Cmd/Ctrl+F)">Find & Replace</button>
-      </div>
-
-      <div class="topbar-right">
-        <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
-        <input type="file" id="image-input" accept="image/*" hidden />
-        <button id="btn-upload" class="btn btn-secondary">Open PDF</button>
-        <button id="btn-sample" class="btn btn-secondary">Sample PDF</button>
-        <button id="btn-undo" class="btn btn-ghost hidden" disabled title="Undo last applied save (Cmd/Ctrl+Z)">Undo</button>
-        <button id="btn-discard" class="btn btn-ghost hidden" disabled title="Discard unapplied edits">Discard</button>
-        <button id="btn-apply" class="btn btn-primary hidden" disabled title="Apply changes (Cmd/Ctrl+S)">
-          Apply Changes <span id="pending-count" class="badge hidden">0</span>
-        </button>
-        <button id="btn-download" class="btn btn-success hidden">Download PDF</button>
-      </div>
-    </header>
-
-    <!-- Find & Replace Bar -->
-    <div id="find-bar" class="find-bar hidden">
-      <div class="format-group">
-        <label for="find-query">Find</label>
-        <input id="find-query" type="text" class="find-input" placeholder="Search text..." />
-        <span id="find-status" class="find-status"></span>
-      </div>
-      <div class="format-group">
-        <label for="find-replace">Replace</label>
-        <input id="find-replace" type="text" class="find-input" placeholder="Replacement..." />
-      </div>
-      <label class="checkbox-label">
-        <input id="find-case" type="checkbox" />
-        <span>Match case</span>
-      </label>
-      <button id="btn-replace-all" class="btn btn-primary">Replace All</button>
-      <button id="btn-find-close" class="btn btn-ghost">Close</button>
-    </div>
-
-    <!-- Formatting Bar -->
-    <div id="format-bar" class="format-bar hidden">
-      <div class="format-group">
-        <label for="prop-text">Text</label>
-        <input id="prop-text" type="text" class="prop-text-input" placeholder="Edit text..." />
-      </div>
-      <div class="format-divider"></div>
-      <div class="format-group">
-        <label for="prop-family">Font</label>
-        <select id="prop-family">
-          <option value="sans">Sans (Helvetica)</option>
-          <option value="serif">Serif (Times)</option>
-          <option value="mono">Mono (Courier)</option>
-        </select>
-        <input id="prop-size" type="number" min="4" max="144" step="0.5" title="Font size (pt)" />
-        <button id="prop-bold" class="toggle-btn" title="Bold"><strong>B</strong></button>
-        <button id="prop-italic" class="toggle-btn" title="Italic"><em>I</em></button>
-      </div>
-      <div class="format-divider"></div>
-      <div class="format-group">
-        <label for="prop-color">Color</label>
-        <input id="prop-color" type="color" value="#000000" title="Text color" />
-      </div>
-      <div class="format-group">
-        <label class="checkbox-label" title="Wrap long text inside the box width">
-          <input id="prop-wrap" type="checkbox" />
-          <span>Wrap</span>
-        </label>
-      </div>
-      <div class="format-group" id="bg-group">
-        <label class="checkbox-label" title="Fill original text area with a solid background color">
-          <input id="prop-bg-enabled" type="checkbox" />
-          <span>Cover Fill</span>
-        </label>
-        <input id="prop-bg-color" type="color" value="#ffffff" title="Background cover color" disabled />
-      </div>
-      <div class="format-divider"></div>
-      <button id="prop-delete" class="btn btn-danger-outline">Delete</button>
-    </div>
-
-    <!-- Image Bar -->
-    <div id="image-bar" class="format-bar hidden">
-      <div class="format-group"><label>Image</label></div>
-      <button id="image-replace" class="btn btn-secondary btn-sm">Replace…</button>
-      <button id="image-delete" class="btn btn-danger-outline">Delete</button>
-      <div class="format-divider"></div>
-      <div class="format-group">Drag to move. Drag a corner to resize, or a side to stretch.</div>
-    </div>
-
-    <!-- Main Content -->
-    <main class="workspace" id="workspace">
-      <!-- Empty State -->
-      <div id="empty-state" class="empty-state">
-        <div class="drop-zone" id="drop-zone">
-          <div class="drop-icon">📄</div>
-          <h1>Edit Text in Any PDF</h1>
-          <p>Drop a PDF file here, or click below to open one. Double-click any text to type directly on the page. Drag text or images to move them.</p>
-          <div class="empty-actions">
-            <button id="empty-upload" class="btn btn-primary btn-lg">Choose PDF File</button>
-            <button id="empty-sample" class="btn btn-secondary btn-lg">Try Sample PDF</button>
-          </div>
-          <p id="engine-status" class="engine-status" role="status">Getting the editor ready… The first visit downloads about 25 MB.</p>
-          <p class="privacy-note">Your PDF stays on this device. It is never uploaded.</p>
+        <div class="find-row">
+          <button id="find-replace" class="btn btn-secondary">Replace</button>
+          <button id="find-replace-all" class="btn btn-secondary">Replace all</button>
         </div>
       </div>
 
-      <!-- Editor View -->
-      <div id="editor-view" class="editor-view hidden">
-        <aside class="sidebar" id="page-sidebar">
-          <div class="sidebar-header">Pages</div>
-          <div class="page-list" id="page-list"></div>
-        </aside>
-
-        <section class="canvas-viewport" id="canvas-viewport">
-          <div class="page-stage" id="page-stage">
-            <img id="page-image" class="page-image" alt="PDF Page" draggable="false" />
-            <div id="overlay-layer" class="overlay-layer"></div>
-          </div>
-        </section>
+      <div class="page-controls">
+        <span id="page-label" class="page-label"></span>
+        <span class="divider"></span>
+        <button id="zoom-out" class="icon-btn" title="Zoom out" aria-label="Zoom out"><svg class="icon"><use href="#i-minus" /></svg></button>
+        <button id="zoom-label" class="zoom-label" title="Fit the page to the window"></button>
+        <button id="zoom-in" class="icon-btn" title="Zoom in" aria-label="Zoom in"><svg class="icon"><use href="#i-plus" /></svg></button>
       </div>
-    </main>
-
-    <!-- Floating Zoom & Status -->
-    <div id="zoom-controls" class="zoom-controls hidden">
-      <button id="zoom-out" class="zoom-btn" title="Zoom out">−</button>
-      <span id="zoom-label" class="zoom-label">125%</span>
-      <button id="zoom-in" class="zoom-btn" title="Zoom in">+</button>
     </div>
+  </main>
 
-    <div id="toast" class="toast hidden" role="status"></div>
-
-    <dialog id="password-dialog" class="dialog">
-      <form method="dialog">
-        <h2>Password needed</h2>
-        <p id="password-message"></p>
-        <input id="password-input" type="password" autocomplete="off" aria-label="PDF password" />
-        <p class="dialog-note">The edited copy you download won't have a password.</p>
-        <div class="dialog-actions">
-          <button type="button" id="password-cancel" class="btn btn-ghost">Cancel</button>
-          <button type="submit" value="open" class="btn btn-primary">Open PDF</button>
-        </div>
-      </form>
-    </dialog>
+  <!-- Floats next to the text being edited -->
+  <div id="text-bar" class="float-bar hidden" role="toolbar" aria-label="Text style">
+    <select id="bar-family" title="Font" aria-label="Font">
+      <option value="sans">Helvetica</option>
+      <option value="serif">Times</option>
+      <option value="mono">Courier</option>
+    </select>
+    <span class="stepper">
+      <button id="bar-smaller" class="icon-btn" title="Smaller" aria-label="Smaller text"><svg class="icon"><use href="#i-minus" /></svg></button>
+      <input id="bar-size" type="text" inputmode="decimal" title="Text size" aria-label="Text size" />
+      <button id="bar-larger" class="icon-btn" title="Larger" aria-label="Larger text"><svg class="icon"><use href="#i-plus" /></svg></button>
+    </span>
+    <button id="bar-bold" class="icon-btn" title="Bold" aria-label="Bold" aria-pressed="false"><b>B</b></button>
+    <button id="bar-italic" class="icon-btn" title="Italic" aria-label="Italic" aria-pressed="false"><i>I</i></button>
+    <label class="swatch" title="Text colour"><span class="swatch-letter">A</span><input id="bar-color" type="color" aria-label="Text colour" /></label>
+    <span id="bar-cover-group" class="cover-group">
+      <label class="check" title="Put a solid colour behind the text, hiding what was there"><input id="bar-cover-on" type="checkbox" />Background</label>
+      <input id="bar-cover" type="color" value="#ffffff" aria-label="Background colour" />
+    </span>
+    <span class="divider"></span>
+    <button id="bar-delete" class="icon-btn danger" title="Delete this text" aria-label="Delete this text"><svg class="icon"><use href="#i-trash" /></svg></button>
+    <button id="bar-done" class="btn btn-primary btn-sm" title="Finish (Esc)">Done</button>
   </div>
 
-  <script src="static/app.js?v=3.0"></script>
+  <!-- Floats next to the selected image -->
+  <div id="image-bar" class="float-bar hidden" role="toolbar" aria-label="Image">
+    <button id="image-replace" class="btn btn-plain"><svg class="icon"><use href="#i-swap" /></svg>Replace</button>
+    <span class="divider"></span>
+    <button id="image-delete" class="btn btn-plain danger"><svg class="icon"><use href="#i-trash" /></svg>Delete</button>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status">
+    <span id="toast-text"></span>
+    <button id="toast-action" class="link-btn hidden"></button>
+  </div>
+
+  <div id="drop-hint" class="drop-hint hidden">Drop your PDF to open it</div>
+
+  <dialog id="password-dialog" class="dialog">
+    <form method="dialog">
+      <h2>This PDF has a password</h2>
+      <p id="password-message"></p>
+      <input id="password-input" type="password" autocomplete="off" aria-label="PDF password" />
+      <p class="dialog-note">The edited copy you download won't have a password.</p>
+      <div class="dialog-actions">
+        <button type="button" id="password-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" value="open" class="btn btn-primary">Open PDF</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="static/app.js?v=4.0"></script>
 </body>
 </html>

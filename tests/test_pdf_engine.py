@@ -355,6 +355,22 @@ class TestPdfEngine(unittest.TestCase):
                 apply_edits_to_pdf(self.sample_pdf, [{**edit, **change}])
             self.assertIn("page 1", str(ctx.exception))
 
+    def test_wrapped_text_is_spaced_like_other_text(self) -> None:
+        text = "One two three four five six seven eight nine ten\nAn-unbreakably-long-word-that-is-wider-than-the-box"
+        edit = {"action": "add", "page_index": 1, "text": text, "x": 50, "y": 300, "size": 10}
+        origins = {}
+        for wrap in (False, True):
+            changed = apply_edits_to_pdf(self.sample_pdf, [{**edit, "wrap": wrap, "box_width": 100}])
+            spans = [s for s in extract_page_spans(changed, 1)["spans"] if 300 <= s["origin"][1] <= 420]
+            origins[wrap] = [s["origin"][1] for s in spans]
+            if wrap:
+                self.assertTrue(all(s["bbox"][2] <= 151 for s in spans), spans)
+                self.assertEqual("".join(s["text"] for s in spans).replace(" ", ""), "".join(text.split()))
+        self.assertGreater(len(origins[True]), len(origins[False]))
+        self.assertAlmostEqual(origins[True][0], origins[False][0], places=2)
+        for above, below in zip(origins[True], origins[True][1:]):
+            self.assertAlmostEqual(below - above, 12, places=2)
+
     def test_wrapped_text_can_use_the_bottom_margin(self) -> None:
         updated = apply_edits_to_pdf(self.sample_pdf, [
             {"action": "add", "page_index": 0, "text": "Last line", "x": 50, "y": 822, "size": 9, "wrap": True},

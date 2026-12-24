@@ -3,13 +3,14 @@
 A PDF text editor that runs entirely in the browser. PDFs are opened, edited and saved on
 the user's own device and are never uploaded, so it needs no server: any static file host works.
 
-- Edit, move, restyle or delete existing text; add new text anywhere
-- Move, resize, replace, delete and add images (the Images mode outlines them)
+- Click any text to change, restyle or delete it; drag it to move it; add new text anywhere
+- Move, resize, replace, delete and add images ("Edit images" outlines them)
 - Find & Replace across all pages
 - Rotated / landscape pages supported
 - Unicode text, including ₹ and Hindi (Devanagari), via bundled Noto fonts
 - Opens password-protected PDFs (the edited copy is saved without the password)
-- Undo history, download the edited PDF
+- Undo and redo every change; work is saved automatically in the browser
+- Works with a mouse, a keyboard or a touch screen
 
 ## Run locally
 
@@ -29,8 +30,10 @@ There is no build step. Every push to `main` updates the site.
 - `static/engine-worker.js` runs Python and PyMuPDF, built for browsers (Pyodide), in the
   background. They come from jsDelivr and PyPI: about 25 MB on the first visit, then cached.
 - `pdf_engine.py` and `pdf_images.py` do the PDF work; `browser_api.py` connects them to the page.
-- The open document and its last 20 versions are kept in the browser's storage, so it is still
-  there after a reload. It is removed once unused for 7 days.
+- The opened PDF never changes. `static/app.js` keeps a list of the user's changes, and the engine
+  applies them whenever it draws a page or makes the download, so both always look the same.
+- The PDF, the changes and the undo steps are kept in the browser's storage, so they are still
+  there after a reload. They are removed once unused for 7 days.
 - After changing `app.js`, `engine-worker.js` or `styles.css`, raise the `?v=` numbers in
   `index.html` and `app.js` so browsers fetch the new files.
 
