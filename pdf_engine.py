@@ -11,6 +11,8 @@ from typing import Any
 
 import fitz  # PyMuPDF
 
+from pdf_images import IMAGE_ACTIONS, EditError, edit_page_images
+
 BASE14_FONTS: dict[tuple[str, bool, bool], str] = {
     ("sans", False, False): "helv",
     ("sans", True, False): "hebo",
@@ -155,13 +157,31 @@ HTML_BASELINE_RATIO = 0.971
 HTML_LEFT_INSET = 1.0
 
 
-def needs_unicode_font(text: str) -> bool:
-    """True if the text has characters the Base-14 fonts cannot show (₹, Hindi, CJK...)."""
+def _encodable(text: str, encoding: str) -> bool:
     try:
-        text.encode("cp1252")
-        return False
-    except UnicodeEncodeError:
+        text.encode(encoding)
         return True
+    except UnicodeEncodeError:
+        return False
+
+
+@lru_cache(maxsize=32)
+def _load_font(fontfile: str) -> fitz.Font:
+    return fitz.Font(fontfile=fontfile)
+
+
+def needs_html_engine(text: str, fontfile: str | None) -> bool:
+    """True if plain insertion would lose characters, so the HTML engine must draw the text.
+
+    PyMuPDF writes text in the built-in fonts as Latin-1 and turns anything else, such as
+    € “ ” ’ and –, into a dot. Font files cover those, but other scripts also need shaping.
+    """
+    if not fontfile:
+        return not _encodable(text, "latin-1")
+    if not _encodable(text, "cp1252"):
+        return True
+    font = _load_font(fontfile)
+    return any(not font.has_glyph(ord(c)) for c in set(text) if not c.isspace())
 
 
 def dir_to_rotate(direction: Any) -> int:
@@ -187,11 +207,12 @@ def _insert_unicode_text(
     italic: bool,
     wrap: bool,
     rotate: int,
-) -> None:
+) -> bool:
     """Insert text with full Unicode support and script shaping (Devanagari, etc.).
 
     Uses MuPDF's HTML engine, which falls back to bundled Noto fonts per script.
     `display_rect` is the text box in display (rotated-page) coordinates.
+    Returns False, having drawn nothing, if the text does not fit.
     """
     css = (
         f"* {{ font-family: {CSS_FAMILY.get(family, 'sans-serif')}; font-size: {size}px; "
@@ -200,13 +221,56 @@ def _insert_unicode_text(
         f"white-space: {'pre-wrap' if wrap else 'pre'}; }}"
     )
     body = html.escape(text).replace("\n", "<br>")
-    page.insert_htmlbox(
+    spare_height, _ = page.insert_htmlbox(
         _display_rect_to_page(page, display_rect),
         f"<div>{body}</div>",
         css=css,
         scale_low=1,  # never shrink the text to fit
         rotate=rotate,
     )
+    return spare_height >= 0
+
+
+def _does_not_fit(text: str, page: fitz.Page) -> EditError:
+    snippet = " ".join(text.split())
+    if len(snippet) > 30:
+        snippet = snippet[:30].rstrip() + "…"
+    return EditError(
+        f"“{snippet}” runs past the bottom of page {page.number + 1}. "
+        "Shorten it, make it smaller or move it up."
+    )
+
+
+class UnreadablePdfError(ValueError):
+    """The uploaded file cannot be opened as a PDF."""
+
+
+class PasswordRequiredError(ValueError):
+    """The uploaded PDF needs a password, or the given one is wrong."""
+
+
+def open_uploaded_pdf(pdf_bytes: bytes, password: str = "") -> tuple[bytes, dict[str, Any]]:
+    """Check an uploaded PDF and unlock it. Returns (unlocked bytes, page info)."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise UnreadablePdfError from exc
+    try:
+        if doc.needs_pass:
+            if not password:
+                raise PasswordRequiredError("This PDF is password-protected.")
+            if not doc.authenticate(password):
+                raise PasswordRequiredError("That password is not correct.")
+            pdf_bytes = doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE)
+    finally:
+        doc.close()
+    try:
+        info = get_pdf_info(pdf_bytes)
+    except Exception as exc:
+        raise UnreadablePdfError from exc
+    if info["page_count"] == 0:
+        raise UnreadablePdfError
+    return pdf_bytes, info
 
 
 def get_pdf_info(pdf_bytes: bytes) -> dict[str, Any]:
@@ -349,7 +413,10 @@ def _page_spans(page: fitz.Page, page_index: int) -> dict[str, Any]:
 
 
 def apply_edits_to_pdf(pdf_bytes: bytes, edits: list[dict[str, Any]]) -> bytes:
-    """Apply text edits, deletions, moves, and additions to a PDF."""
+    """Apply text and image edits, deletions, moves, and additions to a PDF.
+
+    Raises EditError, leaving nothing half-applied, if an edit cannot be carried out.
+    """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     used_custom_font = False
     try:
@@ -362,6 +429,12 @@ def apply_edits_to_pdf(pdf_bytes: bytes, edits: list[dict[str, Any]]) -> bytes:
             if page_index < 0 or page_index >= len(doc):
                 continue
             page = doc[page_index]
+
+            # Images first: they are looked up by their position in the page's original
+            # instructions, which the text edits below rewrite.
+            image_edits = [e for e in page_edits if e.get("action") in IMAGE_ACTIONS]
+            if image_edits:
+                edit_page_images(page, image_edits)
 
             # All coordinates from the browser are display coordinates (page as shown,
             # after /Rotate). PyMuPDF wants unrotated page coordinates, so convert.
@@ -439,23 +512,39 @@ def apply_edits_to_pdf(pdf_bytes: bytes, edits: list[dict[str, Any]]) -> bytes:
                 else:
                     avail_w = max(page.rect.width - base_x, 50.0)
 
-                if needs_unicode_font(text):
-                    # ₹, Hindi and other scripts: HTML engine with Noto fallback fonts + shaping
-                    html_top = base_y - size * HTML_BASELINE_RATIO
-                    box = fitz.Rect(base_x - HTML_LEFT_INSET, html_top, base_x + avail_w, max(page.rect.height, html_top + size * 2))
-                    _insert_unicode_text(page, box, text, size, color_hex, family, bold, italic, wrap, rotate)
-                    continue
+                lines = text.splitlines() or [text]
+                line_height = size * 1.2
+                last_line_y = base_y + (len(lines) - 1) * line_height
+                if base_y < page.rect.height < last_line_y:
+                    raise _does_not_fit(text, page)
 
                 fontname, fontfile = resolve_font(
                     edit.get("original_font"), family, bold, italic,
                     use_original_font=not bool(edit.get("format_modified", False)),
                 )
+
+                if needs_html_engine(text, fontfile):
+                    # €, ₹, Hindi and other scripts: HTML engine with Noto fallback fonts + shaping
+                    html_top = base_y - size * HTML_BASELINE_RATIO
+                    html_bottom = page.rect.height
+                    if not wrap:
+                        # room for taller scripts; the lines were checked against the page above
+                        html_bottom = max(html_bottom, last_line_y + len(lines) * size)
+                    box = fitz.Rect(base_x - HTML_LEFT_INSET, html_top, base_x + avail_w, html_bottom)
+                    if box.is_empty or not _insert_unicode_text(
+                        page, box, text, size, color_hex, family, bold, italic, wrap, rotate
+                    ):
+                        raise _does_not_fit(text, page)
+                    continue
+
                 if fontfile:
                     used_custom_font = True
 
                 if wrap:
-                    tb_rect = fitz.Rect(base_x, top_y, base_x + avail_w, page.rect.height - 16.0)
-                    page.insert_textbox(
+                    tb_rect = fitz.Rect(base_x, top_y, base_x + avail_w, page.rect.height)
+                    if tb_rect.is_empty:
+                        raise _does_not_fit(text, page)
+                    spare_height = page.insert_textbox(
                         _display_rect_to_page(page, tb_rect),
                         text,
                         fontname=fontname,
@@ -464,9 +553,9 @@ def apply_edits_to_pdf(pdf_bytes: bytes, edits: list[dict[str, Any]]) -> bytes:
                         color=color,
                         rotate=rotate,
                     )
+                    if spare_height < 0:  # PyMuPDF draws nothing at all in this case
+                        raise _does_not_fit(text, page)
                 else:
-                    lines = text.splitlines() or [text]
-                    line_height = size * 1.2
                     for line_idx, line_text in enumerate(lines):
                         if not line_text:
                             continue

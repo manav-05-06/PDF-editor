@@ -4,14 +4,19 @@ import asyncio
 import io
 import os
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 import fitz
 from fastapi import HTTPException, UploadFile
 
 import main as app_main
 from pdf_engine import (
+    EditError,
     apply_edits_to_pdf,
     detect_font_style,
     create_sample_pdf,
@@ -22,6 +27,18 @@ from pdf_engine import (
     render_page_png,
     replace_text_in_pdf,
 )
+
+_real_sessions_dir = app_main.SESSIONS_DIR
+
+
+def setUpModule() -> None:
+    # Never touch the documents of the real app
+    app_main.SESSIONS_DIR = Path(tempfile.mkdtemp(prefix="pdf-editor-tests-"))
+
+
+def tearDownModule() -> None:
+    shutil.rmtree(app_main.SESSIONS_DIR, ignore_errors=True)
+    app_main.SESSIONS_DIR = _real_sessions_dir
 
 
 class TestPdfEngine(unittest.TestCase):
@@ -287,6 +304,108 @@ class TestPdfEngine(unittest.TestCase):
         self.assertEqual("".join(s["text"] for s in line), "₹7,000")
         self.assertAlmostEqual(line[0]["bbox"][0], span["bbox"][0], delta=0.5)
 
+    # ---------- characters outside Latin-1 ----------
+
+    def _texts_near(self, pdf: bytes, page_index: int, y: float) -> str:
+        spans = extract_page_spans(pdf, page_index)["spans"]
+        return "".join(s["text"] for s in spans if abs(s["origin"][1] - y) < 2)
+
+    def test_euro_quotes_and_dashes_survive(self) -> None:
+        for text in ("Price €500", "2020–2024", "“quoted” — it’s", "café"):
+            for wrap in (False, True):
+                updated = apply_edits_to_pdf(self.sample_pdf, [
+                    {"action": "add", "page_index": 1, "text": text, "x": 50, "y": 300, "size": 12, "wrap": wrap},
+                ])
+                self.assertIn(text, fitz.open(stream=updated, filetype="pdf")[1].get_text())
+
+    def test_curly_quote_edit_keeps_position_and_size(self) -> None:
+        span = next(s for s in extract_page_spans(self.sample_pdf, 1)["spans"] if s["text"].startswith("Payment"))
+        updated = apply_edits_to_pdf(self.sample_pdf, [
+            {**span, "action": "edit", "page_index": 1, "text": "It’s due – today", "orig_bbox": span["bbox"]},
+        ])
+        new = next(s for s in extract_page_spans(updated, 1)["spans"] if "due" in s["text"])
+        self.assertEqual(new["text"], "It’s due – today")
+        self.assertAlmostEqual(new["origin"][0], span["origin"][0], delta=0.5)
+        self.assertAlmostEqual(new["origin"][1], span["origin"][1], delta=0.5)
+        self.assertAlmostEqual(new["size"], span["size"], delta=0.1)
+
+    @unittest.skipUnless(os.path.isdir("/System/Library/Fonts"), "needs macOS system fonts")
+    def test_curly_quote_edit_keeps_a_matched_system_font(self) -> None:
+        updated = apply_edits_to_pdf(self.sample_pdf, [
+            {"action": "add", "page_index": 1, "text": "It’s €5", "x": 50, "y": 300, "size": 12,
+             "original_font": "ABCDEF+Georgia"},
+        ])
+        new = next(s for s in extract_page_spans(updated, 1)["spans"] if "€5" in s["text"])
+        self.assertEqual(new["text"], "It’s €5")
+        self.assertIn("Georgia", new["original_font"])
+
+    # ---------- text that does not fit ----------
+
+    def test_text_that_does_not_fit_is_refused_not_lost(self) -> None:
+        footer = next(s for s in extract_page_spans(self.sample_pdf, 0)["spans"] if s["text"].startswith("Page 1 of 2"))
+        edit = {**footer, "action": "edit", "page_index": 0, "orig_bbox": footer["bbox"], "box_width": 120.0}
+        cases = {
+            "wrapped": {"wrap": True, "text": "A long footer that needs many lines. " * 5},
+            "wrapped, HTML engine": {"wrap": True, "text": "A long footer – that needs many lines. " * 5},
+            "typed line breaks": {"wrap": False, "text": "line\n" * 10 + "end"},
+            "typed line breaks, HTML engine": {"wrap": False, "text": "li–ne\n" * 10 + "end"},
+        }
+        for name, change in cases.items():
+            with self.subTest(name), self.assertRaises(EditError) as ctx:
+                apply_edits_to_pdf(self.sample_pdf, [{**edit, **change}])
+            self.assertIn("page 1", str(ctx.exception))
+
+    def test_wrapped_text_can_use_the_bottom_margin(self) -> None:
+        updated = apply_edits_to_pdf(self.sample_pdf, [
+            {"action": "add", "page_index": 0, "text": "Last line", "x": 50, "y": 822, "size": 9, "wrap": True},
+        ])
+        self.assertIn("Last line", fitz.open(stream=updated, filetype="pdf")[0].get_text())
+
+    def test_refused_edit_leaves_the_document_unchanged(self) -> None:
+        doc_id = app_main.load_sample_pdf()["doc_id"]
+        before = (app_main._session_dir(doc_id) / "current.pdf").read_bytes()
+        with self.assertRaises(HTTPException) as ctx:
+            app_main.apply_edits(doc_id, app_main.ApplyEditsRequest(edits=[
+                {"action": "add", "page_index": 0, "text": "fine", "x": 50, "y": 600},
+                {"action": "add", "page_index": 0, "text": "too long " * 200, "x": 50, "y": 800, "wrap": True},
+            ]))
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual((app_main._session_dir(doc_id) / "current.pdf").read_bytes(), before)
+        self.assertFalse(app_main.document_info(doc_id)["can_undo"])
+
+    # ---------- uploads ----------
+
+    def _upload(self, data: bytes, **kwargs) -> dict:
+        return asyncio.run(app_main.upload_pdf(UploadFile(file=io.BytesIO(data), filename="a.pdf"), **kwargs))
+
+    def _session_count(self) -> int:
+        return len(list(app_main.SESSIONS_DIR.iterdir()))
+
+    def test_damaged_upload_gives_clear_error_and_no_folder(self) -> None:
+        before = self._session_count()
+        with self.assertRaises(HTTPException) as ctx:
+            self._upload(b"%PDF" + b"junk" * 50)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("could not be opened", ctx.exception.detail)
+        self.assertEqual(self._session_count(), before)
+
+    def test_password_protected_upload(self) -> None:
+        locked = fitz.open(stream=self.sample_pdf, filetype="pdf").tobytes(
+            encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner"
+        )
+        before = self._session_count()
+        for password, message in ((None, "password-protected"), ("wrong", "not correct")):
+            with self.assertRaises(HTTPException) as ctx:
+                self._upload(locked, password=password)
+            self.assertEqual(ctx.exception.detail["code"], "password_required")
+            self.assertIn(message, ctx.exception.detail["message"])
+        self.assertEqual(self._session_count(), before)
+
+        doc_id = self._upload(locked, password="secret")["doc_id"]
+        self.assertIn("ACME STUDIO", [s["text"] for s in app_main.page_spans(doc_id, 0)["spans"]])
+        rep = app_main.replace_text(doc_id, app_main.ReplaceRequest(query="ACME", replacement="OMEGA"))
+        self.assertEqual(rep["replaced_count"], 1)
+
     # ---------- other fixes ----------
 
     def test_font_names_containing_bo_are_not_bold(self) -> None:
@@ -332,6 +451,36 @@ class TestPdfEngine(unittest.TestCase):
         finally:
             for d in (old_doc, fresh_doc):
                 shutil.rmtree(app_main._session_dir(d), ignore_errors=True)
+
+    def test_browsers_always_check_for_a_newer_page(self) -> None:
+        self.assertEqual(app_main.serve_index().headers["cache-control"], "no-cache")
+        files = app_main.RevalidatedStaticFiles(directory=str(app_main.STATIC_DIR))
+        scope = {"type": "http", "method": "GET", "headers": []}
+        response = asyncio.run(files.get_response("app.js", scope))
+        self.assertEqual(response.headers["cache-control"], "no-cache")
+
+    def test_importing_the_app_does_not_delete_documents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(app_main.__file__).parent
+            for name in ("main.py", "pdf_engine.py", "pdf_images.py"):
+                shutil.copy(root / name, tmp)
+            (Path(tmp) / "static").mkdir()
+            old = Path(tmp) / ".sessions" / "0123456789ab"
+            old.mkdir(parents=True)
+            os.utime(old, (0, 0))
+
+            run = [sys.executable, "-c"]
+            subprocess.run(run + ["import main"], cwd=tmp, check=True)
+            self.assertTrue(old.exists())
+
+            start = (
+                "import asyncio, main\n"
+                "async def go():\n"
+                "    async with main.lifespan(main.app): pass\n"
+                "asyncio.run(go())"
+            )
+            subprocess.run(run + [start], cwd=tmp, check=True)
+            self.assertFalse(old.exists())  # a running server still cleans up
 
 
 if __name__ == "__main__":

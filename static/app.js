@@ -8,20 +8,33 @@
     pages: [],
     currentPage: 0,
     scale: 1.25,
-    mode: "edit", // "edit" | "add"
+    mode: "edit", // "edit" | "images" | "add"
     canUndo: false,
     spansByPage: {},
+    imagesByPage: {},
     draftEdits: {},
     addedTexts: {},
-    selected: null, // { type: "span" | "added", pageIndex, id }
+    draftImages: {}, // changes to images already in the PDF
+    addedImages: {},
+    selected: null, // { type: "span" | "added" | "image" | "addedImage", pageIndex, id }
+    busy: false, // a save is running
     editingInline: false,
     findOpen: false,
     findMatches: [], // [{ page_index, span_id, text, bbox }]
-    imageBust: Date.now(),
+    version: 0, // goes up whenever the document changes
   };
 
   const el = {
     fileInput: document.getElementById("file-input"),
+    imageInput: document.getElementById("image-input"),
+    btnAddImage: document.getElementById("btn-add-image"),
+    imageBar: document.getElementById("image-bar"),
+    imageReplace: document.getElementById("image-replace"),
+    imageDelete: document.getElementById("image-delete"),
+    passwordDialog: document.getElementById("password-dialog"),
+    passwordMessage: document.getElementById("password-message"),
+    passwordInput: document.getElementById("password-input"),
+    passwordCancel: document.getElementById("password-cancel"),
     btnUpload: document.getElementById("btn-upload"),
     btnSample: document.getElementById("btn-sample"),
     btnFind: document.getElementById("btn-find"),
@@ -33,6 +46,7 @@
     docFilename: document.getElementById("doc-filename"),
     modeGroup: document.getElementById("mode-group"),
     modeEdit: document.getElementById("mode-edit"),
+    modeImages: document.getElementById("mode-images"),
     modeAdd: document.getElementById("mode-add"),
     findBar: document.getElementById("find-bar"),
     findQuery: document.getElementById("find-query"),
@@ -53,8 +67,10 @@
     propBgEnabled: document.getElementById("prop-bg-enabled"),
     propBgColor: document.getElementById("prop-bg-color"),
     propDelete: document.getElementById("prop-delete"),
+    workspace: document.getElementById("workspace"),
     emptyState: document.getElementById("empty-state"),
     dropZone: document.getElementById("drop-zone"),
+    engineStatus: document.getElementById("engine-status"),
     emptyUpload: document.getElementById("empty-upload"),
     emptySample: document.getElementById("empty-sample"),
     editorView: document.getElementById("editor-view"),
@@ -74,7 +90,57 @@
     el.toast.textContent = msg;
     el.toast.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2800);
+    // Longer messages stay up long enough to read
+    toastTimer = setTimeout(() => el.toast.classList.add("hidden"), Math.max(2800, msg.length * 70));
+  }
+
+  // The PDF engine runs on this device, in the background. See engine-worker.js.
+  const engine = new Worker("static/engine-worker.js?v=3.0", { type: "module" });
+  const waiting = new Map(); // request id -> function that finishes it
+  let lastRequestId = 0;
+  let engineBroken = false;
+
+  engine.addEventListener("message", ({ data: { id, ...reply } }) => {
+    waiting.get(id)(reply);
+    waiting.delete(id);
+  });
+  // Only when the worker itself can't start; failed requests are answered normally
+  engine.addEventListener("error", () => {
+    engineBroken = true;
+    for (const finish of waiting.values()) finish(brokenReply());
+    waiting.clear();
+  });
+
+  function brokenReply() {
+    const message = "The editor could not start. Reload the page, or try an up-to-date browser.";
+    return { ok: false, error: { code: "", message } };
+  }
+
+  // Ask the engine for something. Never throws: resolves to { ok, data } or { ok, error: { code, message } }
+  function request(op, args = {}) {
+    if (engineBroken) return Promise.resolve(brokenReply());
+    return new Promise((resolve) => {
+      const id = ++lastRequestId;
+      waiting.set(id, resolve);
+      engine.postMessage({ id, op, args });
+    });
+  }
+
+  function clearDrafts() {
+    state.draftEdits = {};
+    state.addedTexts = {};
+    state.draftImages = {};
+    state.addedImages = {};
+    state.selected = null;
+    state.editingInline = false;
+  }
+
+  function confirmLosingDrafts(action) {
+    const count = getPendingEditsList().length;
+    if (count === 0) return true;
+    return window.confirm(
+      `You have ${count} change${count === 1 ? "" : "s"} you haven't applied. ${action} will discard ${count === 1 ? "it" : "them"}. Continue?`
+    );
   }
 
   function familyToCss(family) {
@@ -130,19 +196,46 @@
         });
       }
     }
+    for (const [pageStr, map] of Object.entries(state.draftImages)) {
+      for (const item of Object.values(map)) {
+        edits.push({
+          action: item.deleted ? "delete_image" : "edit_image",
+          page_index: Number(pageStr),
+          image_index: item.index,
+          orig_bbox: item.origBbox,
+          bbox: item.bbox,
+          image_data: item.deleted || !item.newData ? null : base64Of(item.newData),
+        });
+      }
+    }
+    for (const [pageStr, list] of Object.entries(state.addedImages)) {
+      for (const item of list) {
+        edits.push({
+          action: "add_image",
+          page_index: Number(pageStr),
+          bbox: item.bbox,
+          image_data: base64Of(item.newData),
+        });
+      }
+    }
     return edits;
   }
 
+  function base64Of(dataUrl) {
+    return dataUrl.slice(dataUrl.indexOf(",") + 1);
+  }
+
   function pageHasDrafts(pageIndex) {
-    const hasEdits = state.draftEdits[pageIndex] && Object.keys(state.draftEdits[pageIndex]).length > 0;
-    const hasAdded = state.addedTexts[pageIndex] && state.addedTexts[pageIndex].length > 0;
-    return Boolean(hasEdits || hasAdded);
+    return [state.draftEdits, state.addedTexts, state.draftImages, state.addedImages].some(
+      (drafts) => Object.keys(drafts[pageIndex] || {}).length > 0
+    );
   }
 
   function updateToolbarState() {
     const hasDoc = Boolean(state.docId);
     el.docFilename.classList.toggle("hidden", !hasDoc);
     el.modeGroup.classList.toggle("hidden", !hasDoc);
+    el.btnAddImage.classList.toggle("hidden", !hasDoc);
     el.btnFind.classList.toggle("hidden", !hasDoc);
     el.btnUndo.classList.toggle("hidden", !hasDoc);
     el.btnDiscard.classList.toggle("hidden", !hasDoc);
@@ -157,7 +250,7 @@
 
     el.docFilename.textContent = state.filename;
     const pending = getPendingEditsList().length;
-    el.btnApply.disabled = pending === 0;
+    el.btnApply.disabled = pending === 0 || state.busy;
     el.btnDiscard.disabled = pending === 0;
     el.btnUndo.disabled = !state.canUndo;
     el.pendingCount.textContent = String(pending);
@@ -165,11 +258,48 @@
     el.zoomLabel.textContent = `${Math.round(state.scale * 100)}%`;
 
     el.modeEdit.classList.toggle("active", state.mode === "edit");
+    el.modeImages.classList.toggle("active", state.mode === "images");
     el.modeAdd.classList.toggle("active", state.mode === "add");
+    el.overlayLayer.classList.toggle("image-mode", state.mode === "images");
     el.overlayLayer.classList.toggle("add-mode", state.mode === "add");
   }
 
+  // Sidebar pictures are drawn one at a time, once scrolled into view, and kept until the page
+  // list is for another document. After a change the old picture stays until the new one is ready.
+  const BLANK_IMAGE = "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=";
+  const thumbs = new Map(); // page index -> { url, version }
+  let thumbQueue = Promise.resolve();
+  const thumbObserver = new IntersectionObserver((entries) => {
+    for (const { isIntersecting, target } of entries) {
+      if (!isIntersecting) continue;
+      thumbObserver.unobserve(target);
+      const pageIndex = Number(target.dataset.page);
+      const { version } = state;
+      const url = thumbs.get(pageIndex)?.url;
+      thumbs.set(pageIndex, { url, version });
+      thumbQueue = thumbQueue.then(() => drawThumb(pageIndex, version));
+    }
+  });
+
+  async function drawThumb(pageIndex, version) {
+    if (version !== state.version) return;
+    const res = await request("page_image", { page: pageIndex, zoom: 0.35 });
+    if (version !== state.version || !res.ok) return;
+    const old = thumbs.get(pageIndex)?.url;
+    const url = URL.createObjectURL(res.data);
+    thumbs.set(pageIndex, { url, version });
+    const img = el.pageList.querySelector(`img[data-page="${pageIndex}"]`);
+    if (img) img.src = url;
+    if (old) URL.revokeObjectURL(old);
+  }
+
+  function clearThumbs() {
+    for (const { url } of thumbs.values()) if (url) URL.revokeObjectURL(url);
+    thumbs.clear();
+  }
+
   function renderSidebar() {
+    thumbObserver.disconnect();
     el.pageList.innerHTML = "";
     for (let i = 0; i < state.pageCount; i++) {
       const btn = document.createElement("button");
@@ -178,8 +308,10 @@
       const thumb = document.createElement("img");
       thumb.className = "page-thumb";
       thumb.alt = `Page ${i + 1}`;
-      thumb.loading = "lazy";
-      thumb.src = `/api/doc/${state.docId}/page/${i}/image?zoom=0.35&t=${state.imageBust}`;
+      thumb.dataset.page = i;
+      thumb.style.aspectRatio = `${state.pages[i].width} / ${state.pages[i].height}`;
+      thumb.src = thumbs.get(i)?.url || BLANK_IMAGE;
+      if (thumbs.get(i)?.version !== state.version) thumbObserver.observe(thumb);
 
       const footer = document.createElement("div");
       footer.className = "page-item-footer";
@@ -256,7 +388,13 @@
   }
 
   function updateFormatBar() {
-    const rec = getSelectedRecord();
+    const image = getSelectedImage();
+    el.imageBar.classList.toggle("hidden", !image);
+    if (image) {
+      el.imageDelete.textContent = image.deleted ? "Restore" : "Delete";
+      el.imageReplace.disabled = Boolean(image.deleted);
+    }
+    const rec = image ? null : getSelectedRecord();
     if (!rec) {
       el.formatBar.classList.add("hidden");
       return;
@@ -336,6 +474,18 @@
     });
   }
 
+  // Opening the editor starts a draft; forget it if nothing was actually changed
+  function dropUnchangedDraft(rec) {
+    for (const [pageIndex, map] of Object.entries(state.draftEdits)) {
+      if (map[rec.id] !== rec) continue;
+      const span = (state.spansByPage[pageIndex] || []).find((s) => s.id === rec.id);
+      const changed =
+        !span || rec.text !== span.text || rec.dx || rec.dy ||
+        rec.formatModified || rec.wrap || rec.bgEnabled || rec.deleted;
+      if (!changed) delete map[rec.id];
+    }
+  }
+
   function mountInlineEditor(box, rec) {
     box.innerHTML = "";
     const ta = document.createElement("textarea");
@@ -366,7 +516,10 @@
 
     ta.addEventListener("blur", () => {
       state.editingInline = false;
+      dropUnchangedDraft(rec);
       renderOverlay();
+      renderSidebar();
+      updateToolbarState();
     });
 
     box.appendChild(ta);
@@ -387,6 +540,7 @@
     el.pageStage.style.height = `${h}px`;
 
     el.overlayLayer.innerHTML = "";
+    renderImages(pageIndex, pageMeta); // first, so text boxes sit above images
     const spans = state.spansByPage[pageIndex] || [];
     const drafts = state.draftEdits[pageIndex] || {};
     const pageHitIds = new Set(
@@ -538,6 +692,283 @@
     }
   }
 
+  // ---------- images ----------
+
+  const IMAGE_MIN_SIZE = 8; // points
+  const IMAGE_MAX_SIDE = 4000; // pixels; bigger photos are scaled down
+  const HANDLES = [
+    // [x, y] position on the box, 0..1; 0.5 marks a side handle
+    [0, 0, "nwse-resize"], [0.5, 0, "ns-resize"], [1, 0, "nesw-resize"], [1, 0.5, "ew-resize"],
+    [1, 1, "nwse-resize"], [0.5, 1, "ns-resize"], [0, 1, "nesw-resize"], [0, 0.5, "ew-resize"],
+  ];
+
+  function getSelectedImage() {
+    if (!state.selected) return null;
+    const { type, pageIndex, id } = state.selected;
+    if (type === "addedImage") {
+      return (state.addedImages[pageIndex] || []).find((item) => item.id === id) || null;
+    }
+    if (type !== "image") return null;
+    const draft = (state.draftImages[pageIndex] || {})[id];
+    if (draft) return draft;
+    const image = (state.imagesByPage[pageIndex] || []).find((item) => item.id === id);
+    return image ? { ...image, origBbox: image.bbox } : null;
+  }
+
+  // Copy the image's area from the rendered page, to show while it is being moved
+  function capturePreview(pageIndex, [x0, y0, x1, y1]) {
+    const page = el.pageImage;
+    if (!page.complete || !page.naturalWidth) return "";
+    const ratio = page.naturalWidth / state.pages[pageIndex].width;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round((x1 - x0) * ratio));
+    canvas.height = Math.max(1, Math.round((y1 - y0) * ratio));
+    canvas.getContext("2d").drawImage(page, -x0 * ratio, -y0 * ratio);
+    return canvas.toDataURL();
+  }
+
+  function mutateSelectedImage(updater) {
+    if (!state.selected) return;
+    const { type, pageIndex, id } = state.selected;
+    let item = getSelectedImage();
+    if (!item) return;
+    if (type === "image" && !(state.draftImages[pageIndex] || {})[id]) {
+      item.preview = capturePreview(pageIndex, item.origBbox);
+      state.draftImages[pageIndex] = { ...state.draftImages[pageIndex], [id]: item };
+    }
+    updater(item);
+    const moved = item.origBbox && item.bbox.some((v, i) => Math.abs(v - item.origBbox[i]) > 0.01);
+    if (type === "image" && !moved && !item.deleted && !item.newData) {
+      delete state.draftImages[pageIndex][id]; // back to how it was
+    }
+    renderOverlay();
+    renderSidebar();
+    updateToolbarState();
+    updateFormatBar();
+  }
+
+  function placeBox(node, [x0, y0, x1, y1]) {
+    node.style.left = `${x0 * state.scale}px`;
+    node.style.top = `${y0 * state.scale}px`;
+    node.style.width = `${(x1 - x0) * state.scale}px`;
+    node.style.height = `${(y1 - y0) * state.scale}px`;
+  }
+
+  function renderImages(pageIndex, pageMeta) {
+    const drafts = state.draftImages[pageIndex] || {};
+    for (const image of state.imagesByPage[pageIndex] || []) {
+      const draft = drafts[image.id];
+      if (draft) {
+        const ghost = document.createElement("div");
+        ghost.className = "image-ghost";
+        placeBox(ghost, image.bbox);
+        el.overlayLayer.appendChild(ghost);
+      }
+    }
+    for (const image of state.imagesByPage[pageIndex] || []) {
+      renderImageBox("image", pageIndex, pageMeta, drafts[image.id] || image, Boolean(drafts[image.id]));
+    }
+    for (const item of state.addedImages[pageIndex] || []) {
+      renderImageBox("addedImage", pageIndex, pageMeta, item, true);
+    }
+  }
+
+  function renderImageBox(type, pageIndex, pageMeta, item, isDraft) {
+    const isSelected =
+      state.selected && state.selected.type === type &&
+      state.selected.pageIndex === pageIndex && state.selected.id === item.id;
+    const box = document.createElement("div");
+    box.className = "image-box";
+    if (isDraft) box.classList.add(type === "addedImage" ? "added" : item.deleted ? "deleted" : "modified");
+    if (isSelected) box.classList.add("selected");
+    placeBox(box, item.bbox);
+    box.title = item.deleted ? "Image will be deleted" : "Image";
+
+    const source = item.newData || item.preview;
+    if (isDraft && !item.deleted && source) {
+      const img = document.createElement("img");
+      img.src = source;
+      img.alt = "";
+      img.draggable = false;
+      box.appendChild(img);
+    }
+
+    const select = () => {
+      state.selected = { type, pageIndex, id: item.id };
+      state.editingInline = false;
+    };
+    box.addEventListener("click", (e) => {
+      if (state.mode === "add") return;
+      e.stopPropagation();
+      select();
+      renderOverlay();
+      updateFormatBar();
+    });
+
+    if (!item.deleted) {
+      const [x0, y0, x1, y1] = item.bbox;
+      // A scanned page is one big image: only drag it once selected, to avoid accidents
+      const fillsPage = (x1 - x0) * (y1 - y0) > 0.8 * pageMeta.width * pageMeta.height;
+      box.addEventListener("mousedown", (e) => {
+        if (state.mode === "add" || (fillsPage && !isSelected)) return;
+        trackImageDrag(e, box, select, (dx, dy) => [x0 + dx, y0 + dy, x1 + dx, y1 + dy]);
+      });
+      if (isSelected) {
+        for (const [hx, hy, cursor] of HANDLES) {
+          const handle = document.createElement("div");
+          handle.className = "image-handle";
+          handle.style.left = `${hx * 100}%`;
+          handle.style.top = `${hy * 100}%`;
+          handle.style.cursor = cursor;
+          handle.addEventListener("mousedown", (e) => {
+            e.stopPropagation();
+            trackImageDrag(e, box, select, (dx, dy) => resizedBox(item.bbox, hx, hy, dx, dy));
+          });
+          box.appendChild(handle);
+        }
+      }
+    }
+    el.overlayLayer.appendChild(box);
+  }
+
+  function resizedBox([x0, y0, x1, y1], hx, hy, dx, dy) {
+    const w = x1 - x0;
+    const h = y1 - y0;
+    let newW = hx === 0.5 ? w : Math.max(IMAGE_MIN_SIZE, hx === 1 ? w + dx : w - dx);
+    let newH = hy === 0.5 ? h : Math.max(IMAGE_MIN_SIZE, hy === 1 ? h + dy : h - dy);
+    if (hx !== 0.5 && hy !== 0.5) {
+      const scale = Math.max(newW / w, newH / h); // corners keep the proportions
+      newW = w * scale;
+      newH = h * scale;
+    }
+    const left = hx === 0 ? x1 - newW : x0;
+    const top = hy === 0 ? y1 - newH : y0;
+    return [left, top, left + newW, top + newH];
+  }
+
+  let ignoreNextClick = false;
+  function trackImageDrag(e, box, select, boxFor) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    if (state.editingInline) document.activeElement?.blur();
+    let moved = false;
+    const at = (me) => boxFor((me.clientX - e.clientX) / state.scale, (me.clientY - e.clientY) / state.scale);
+
+    const onMove = (me) => {
+      if (!moved && Math.hypot(me.clientX - e.clientX, me.clientY - e.clientY) < 4) return;
+      moved = true;
+      box.classList.add("dragging");
+      placeBox(box, at(me));
+    };
+    const onUp = (ue) => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (!moved) return;
+      select();
+      mutateSelectedImage((item) => {
+        item.bbox = at(ue);
+      });
+      // The browser may send the page a click when a drag ends; it must not clear the selection
+      ignoreNextClick = true;
+      setTimeout(() => { ignoreNextClick = false; }, 0);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Returns { data, width, height }. PNG and JPEG are kept as they are; anything else the
+  // browser can show, and oversized photos, are converted.
+  async function readImageFile(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const { naturalWidth: width, naturalHeight: height } = img;
+      if (!width || !height) throw new Error("empty image");
+      const shrink = Math.min(1, IMAGE_MAX_SIDE / Math.max(width, height));
+      const isJpeg = file.type === "image/jpeg";
+      if (shrink === 1 && (isJpeg || file.type === "image/png")) {
+        return { data: await readAsDataUrl(file), width, height };
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(width * shrink);
+      canvas.height = Math.round(height * shrink);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      return { data: isJpeg ? canvas.toDataURL("image/jpeg", 0.92) : canvas.toDataURL("image/png"), width, height };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // Largest box with the picture's proportions, centred in the given box
+  function fitInside([x0, y0, x1, y1], width, height) {
+    const scale = Math.min((x1 - x0) / width, (y1 - y0) / height);
+    const w = width * scale;
+    const h = height * scale;
+    const left = (x0 + x1 - w) / 2;
+    const top = (y0 + y1 - h) / 2;
+    return [left, top, left + w, top + h];
+  }
+
+  let imagePickAction = null; // "add" | "replace"
+  function pickImage(action) {
+    imagePickAction = action;
+    el.imageInput.click();
+  }
+
+  async function useImageFile(file) {
+    const action = imagePickAction;
+    const docId = state.docId;
+    const target = state.selected;
+    const pageIndex = state.currentPage;
+    let picture;
+    try {
+      picture = await readImageFile(file);
+    } catch {
+      showToast("That image could not be read. Try a PNG or JPEG.");
+      return;
+    }
+    if (state.docId !== docId) return;
+
+    if (action === "replace") {
+      state.selected = target;
+      mutateSelectedImage((item) => {
+        item.bbox = fitInside(item.bbox, picture.width, picture.height);
+        item.newData = picture.data;
+      });
+      return;
+    }
+    const page = state.pages[pageIndex];
+    const size = Math.min(page.width, page.height) * 0.4;
+    const cx = page.width / 2;
+    const cy = page.height / 2;
+    const id = `img_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    if (!state.addedImages[pageIndex]) state.addedImages[pageIndex] = [];
+    state.addedImages[pageIndex].push({
+      id,
+      bbox: fitInside([cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2], picture.width, picture.height),
+      newData: picture.data,
+    });
+    if (state.mode === "add") state.mode = "edit";
+    state.selected = { type: "addedImage", pageIndex, id };
+    renderOverlay();
+    renderSidebar();
+    updateToolbarState();
+    updateFormatBar();
+  }
+
+  // ---------- pages and documents ----------
+
   async function selectPage(pageIndex) {
     state.currentPage = pageIndex;
     state.selected = null;
@@ -545,109 +976,149 @@
     updateFormatBar();
     renderSidebar();
 
-    const renderZoom = Math.max(2.0, state.scale);
-    el.pageImage.src = `/api/doc/${state.docId}/page/${pageIndex}/image?zoom=${renderZoom}&t=${state.imageBust}`;
+    const { version } = state;
+    showPageImage(pageIndex);
 
     if (!state.spansByPage[pageIndex]) {
-      const res = await fetch(`/api/doc/${state.docId}/page/${pageIndex}/spans`);
+      const res = await request("page_contents", { page: pageIndex });
+      if (version !== state.version) return; // the document changed meanwhile
       if (res.ok) {
-        const data = await res.json();
-        state.spansByPage[pageIndex] = data.spans;
+        state.spansByPage[pageIndex] = res.data.spans;
+        state.imagesByPage[pageIndex] = res.data.images;
+      } else {
+        showToast(res.error.message || "Could not read this page");
       }
     }
     renderOverlay();
     updateToolbarState();
   }
 
-  function loadDocResponse(data) {
-    state.docId = data.doc_id;
-    localStorage.setItem(SESSION_KEY, data.doc_id);
-    state.filename = data.filename;
+  async function showPageImage(pageIndex) {
+    const { version } = state;
+    const res = await request("page_image", { page: pageIndex, zoom: Math.max(2.0, state.scale) });
+    if (version !== state.version || pageIndex !== state.currentPage) return;
+    const old = el.pageImage.src;
+    el.pageImage.src = res.ok ? URL.createObjectURL(res.data) : BLANK_IMAGE;
+    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    if (!res.ok) showToast(res.error.message || "Could not show this page");
+  }
+
+  let warnedNotSaved = false;
+
+  // Take over the engine's version of the document. Drafts refer to the old one, so they go.
+  function useEngineDoc(data) {
     state.pageCount = data.page_count;
     state.pages = data.pages;
     state.canUndo = Boolean(data.can_undo);
     state.spansByPage = {};
-    state.draftEdits = {};
-    state.addedTexts = {};
-    state.selected = null;
-    state.editingInline = false;
+    state.imagesByPage = {};
+    state.version += 1;
+    clearDrafts();
+    if (!data.saved && !warnedNotSaved) {
+      warnedNotSaved = true;
+      window.alert("This browser can't store your document. You can keep editing, but download it before closing this tab.");
+    }
+  }
+
+  function loadDocResponse(data) {
+    state.docId = data.doc_id;
+    localStorage.setItem(SESSION_KEY, data.doc_id);
+    state.filename = data.filename;
     state.findMatches = [];
-    state.imageBust = Date.now();
+    clearThumbs();
+    el.pageImage.src = BLANK_IMAGE;
+    useEngineDoc(data);
     updateToolbarState();
     selectPage(0);
   }
 
+  // Resolves to the typed password, or null if cancelled
+  function askPassword(message) {
+    el.passwordMessage.textContent = message;
+    el.passwordInput.value = "";
+    el.passwordDialog.returnValue = "";
+    el.passwordDialog.showModal();
+    el.passwordInput.focus();
+    return new Promise((resolve) => {
+      el.passwordDialog.addEventListener(
+        "close",
+        () => {
+          const password = el.passwordInput.value;
+          el.passwordInput.value = "";
+          resolve(el.passwordDialog.returnValue === "open" ? password : null);
+        },
+        { once: true }
+      );
+    });
+  }
+
   async function uploadFile(file) {
-    if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
-    const res = await fetch("/api/upload", { method: "POST", body: form });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || "Failed to load PDF");
-      return;
+    if (!file || !confirmLosingDrafts("Opening another PDF")) return;
+    let password = "";
+    for (;;) {
+      const res = await request("open", { file, password });
+      if (res.ok) {
+        loadDocResponse(res.data);
+        showToast(`Loaded ${res.data.filename}`);
+        return;
+      }
+      if (res.error.code !== "password_required") {
+        showToast(res.error.message || "Failed to load PDF");
+        return;
+      }
+      password = await askPassword(res.error.message);
+      if (password === null) return;
     }
-    const data = await res.json();
-    loadDocResponse(data);
-    showToast(`Loaded ${data.filename}`);
   }
 
   async function loadSample() {
-    const res = await fetch("/api/sample", { method: "POST" });
+    if (!confirmLosingDrafts("Opening the sample")) return;
+    const res = await request("sample");
     if (!res.ok) {
-      showToast("Failed to create sample PDF");
+      showToast(res.error.message || "Failed to create sample PDF");
       return;
     }
-    const data = await res.json();
-    loadDocResponse(data);
+    loadDocResponse(res.data);
     showToast("Sample PDF loaded — double-click any text to edit!");
+  }
+
+  function setBusy(busy) {
+    state.busy = busy;
+    // Anything edited during a save would be lost when the new version arrives
+    for (const area of [el.workspace, el.formatBar, el.imageBar]) area.inert = busy;
+    updateToolbarState();
+  }
+
+  // Make a change to the document, one at a time: a second click must not apply it twice.
+  // Returns the new document, or null if it failed; drafts are kept in that case.
+  async function save(op, args, failure) {
+    if (state.busy) return null;
+    setBusy(true);
+    try {
+      const res = await request(op, args);
+      if (res.ok) {
+        useEngineDoc(res.data);
+        await selectPage(state.currentPage);
+        return res.data;
+      }
+      showToast(res.error.message || failure);
+      return null;
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function applyChanges() {
     const edits = getPendingEditsList();
     if (edits.length === 0) return true;
-    el.btnApply.disabled = true;
-    const res = await fetch(`/api/doc/${state.docId}/apply`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ edits }),
-    });
-    if (!res.ok) {
-      showToast("Failed to apply changes");
-      updateToolbarState();
-      return false;
-    }
-    const data = await res.json();
-    state.pages = data.pages;
-    state.canUndo = Boolean(data.can_undo);
-    state.spansByPage = {};
-    state.draftEdits = {};
-    state.addedTexts = {};
-    state.selected = null;
-    state.editingInline = false;
-    state.imageBust = Date.now();
-    await selectPage(state.currentPage);
+    if (!(await save("apply", { edits }, "Failed to apply changes"))) return false;
     showToast(`Applied ${edits.length} change${edits.length > 1 ? "s" : ""}`);
     return true;
   }
 
   async function undoLastApply() {
-    const res = await fetch(`/api/doc/${state.docId}/undo`, { method: "POST" });
-    if (!res.ok) {
-      showToast("Nothing to undo");
-      return;
-    }
-    const data = await res.json();
-    state.pages = data.pages;
-    state.canUndo = Boolean(data.can_undo);
-    state.spansByPage = {};
-    state.draftEdits = {};
-    state.addedTexts = {};
-    state.selected = null;
-    state.editingInline = false;
-    state.imageBust = Date.now();
-    await selectPage(state.currentPage);
-    showToast("Reverted last applied save");
+    if (!confirmLosingDrafts("Undoing the last save")) return;
+    if (await save("undo", {}, "Nothing to undo")) showToast("Reverted last applied save");
   }
 
   async function runFind() {
@@ -659,12 +1130,9 @@
       renderOverlay();
       return;
     }
-    const cs = el.findCase.checked;
-    const res = await fetch(
-      `/api/doc/${state.docId}/find?q=${encodeURIComponent(q)}&case_sensitive=${cs}`
-    );
-    if (!res.ok) return;
-    const data = await res.json();
+    const res = await request("find", { query: q, case_sensitive: el.findCase.checked });
+    if (!res.ok || q !== el.findQuery.value) return; // failed, or already searching for something else
+    const { data } = res;
     state.findMatches = data.matches || [];
     el.findStatus.textContent = `${data.total_matches} match${data.total_matches === 1 ? "" : "es"}`;
     if (state.findMatches.length > 0 && state.findMatches[0].page_index !== state.currentPage) {
@@ -678,37 +1146,30 @@
     if (!state.docId) return;
     const query = el.findQuery.value;
     if (!query) return;
-    const res = await fetch(`/api/doc/${state.docId}/replace`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        query,
-        replacement: el.findReplace.value,
-        case_sensitive: el.findCase.checked,
-      }),
-    });
-    if (!res.ok) {
-      showToast("Replace failed");
-      return;
-    }
-    const data = await res.json();
-    state.pages = data.pages;
-    state.canUndo = Boolean(data.can_undo);
-    state.spansByPage = {};
-    state.draftEdits = {};
-    state.addedTexts = {};
+    // Save unapplied changes first so replacing doesn't discard them
+    if (!(await applyChanges())) return;
+    const data = await save(
+      "replace",
+      { query, replacement: el.findReplace.value, case_sensitive: el.findCase.checked },
+      "Replace failed"
+    );
+    if (!data) return;
     state.findMatches = [];
+    renderOverlay();
     el.findStatus.textContent = `Replaced ${data.replaced_count}`;
-    state.imageBust = Date.now();
-    await selectPage(state.currentPage);
     showToast(`Replaced ${data.replaced_count} occurrence${data.replaced_count === 1 ? "" : "s"}`);
   }
 
   function deleteSelected() {
     if (!state.selected) return;
     const { type, pageIndex, id } = state.selected;
-    if (type === "added") {
-      state.addedTexts[pageIndex] = (state.addedTexts[pageIndex] || []).filter((a) => a.id !== id);
+    if (type === "image") {
+      mutateSelectedImage((item) => {
+        item.deleted = !item.deleted;
+      });
+    } else if (type === "added" || type === "addedImage") {
+      const lists = type === "added" ? state.addedTexts : state.addedImages;
+      lists[pageIndex] = (lists[pageIndex] || []).filter((a) => a.id !== id);
       state.selected = null;
       state.editingInline = false;
       renderOverlay();
@@ -728,6 +1189,22 @@
   el.fileInput.addEventListener("change", (e) => {
     if (e.target.files[0]) uploadFile(e.target.files[0]);
     e.target.value = "";
+  });
+
+  el.btnAddImage.addEventListener("click", () => pickImage("add"));
+  el.imageReplace.addEventListener("click", () => pickImage("replace"));
+  el.imageDelete.addEventListener("click", deleteSelected);
+  el.imageInput.addEventListener("change", (e) => {
+    if (e.target.files[0]) useImageFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  el.passwordCancel.addEventListener("click", () => el.passwordDialog.close());
+
+  // Closing or reloading the tab would lose unapplied changes, so the browser asks first
+  window.addEventListener("beforeunload", (e) => {
+    if (getPendingEditsList().length === 0) return;
+    e.preventDefault();
+    e.returnValue = "";
   });
 
   el.btnSample.addEventListener("click", loadSample);
@@ -754,6 +1231,18 @@
     state.mode = "edit";
     updateToolbarState();
   });
+  el.modeImages.addEventListener("click", () => {
+    state.mode = "images";
+    state.selected = null;
+    state.editingInline = false;
+    renderOverlay();
+    updateFormatBar();
+    updateToolbarState();
+    const page = state.currentPage;
+    if (![...(state.imagesByPage[page] || []), ...(state.addedImages[page] || [])].length) {
+      showToast("This page has no images. Logos and stamps drawn as shapes can't be edited.");
+    }
+  });
   el.modeAdd.addEventListener("click", () => {
     state.mode = "add";
     state.selected = null;
@@ -778,6 +1267,7 @@
   el.btnReplaceAll.addEventListener("click", runReplaceAll);
 
   el.overlayLayer.addEventListener("click", (e) => {
+    if (ignoreNextClick) return;
     if (state.mode === "add") {
       const rect = el.overlayLayer.getBoundingClientRect();
       const x = (e.clientX - rect.left) / state.scale;
@@ -831,10 +1321,7 @@
   el.btnApply.addEventListener("click", applyChanges);
   el.btnUndo.addEventListener("click", undoLastApply);
   el.btnDiscard.addEventListener("click", () => {
-    state.draftEdits = {};
-    state.addedTexts = {};
-    state.selected = null;
-    state.editingInline = false;
+    clearDrafts();
     renderOverlay();
     renderSidebar();
     updateToolbarState();
@@ -847,7 +1334,16 @@
       const ok = await applyChanges();
       if (!ok) return;
     }
-    window.location.href = `/api/doc/${state.docId}/download`;
+    const res = await request("current_file");
+    if (!res.ok) {
+      showToast(res.error.message || "Download failed");
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(res.data);
+    link.download = `edited_${state.filename}`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   });
 
   el.zoomIn.addEventListener("click", () => {
@@ -896,18 +1392,18 @@
     }
   });
 
-  // Restore last session on page load
-  (async function restoreSession() {
-    const savedId = localStorage.getItem(SESSION_KEY);
-    if (savedId) {
-      const res = await fetch(`/api/doc/${savedId}/info`);
-      if (res.ok) {
-        const data = await res.json();
-        loadDocResponse(data);
-        return;
-      }
-      localStorage.removeItem(SESSION_KEY);
-    }
+  // Get the engine ready and reopen the last document
+  (async function start() {
     updateToolbarState();
+    const savedId = localStorage.getItem(SESSION_KEY);
+    // Both are asked for now, so a PDF the user picks meanwhile is opened after them
+    const starting = request("start");
+    const restoring = savedId ? request("restore", { id: savedId }) : null;
+
+    const started = await starting;
+    el.engineStatus.textContent = started.ok ? "" : started.error.message;
+    const restored = await restoring;
+    if (restored?.ok) loadDocResponse(restored.data);
+    else if (restored?.error.code === "not_found") localStorage.removeItem(SESSION_KEY);
   })();
 })();

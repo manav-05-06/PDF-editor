@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PDF Text Editor</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="static/styles.css?v=3.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -20,14 +20,17 @@
 
       <div class="topbar-center">
         <div class="mode-group hidden" id="mode-group">
-          <button id="mode-edit" class="mode-btn active" title="Click text to edit or drag to move">Edit Text</button>
+          <button id="mode-edit" class="mode-btn active" title="Click text or an image to edit it, drag to move">Edit</button>
+          <button id="mode-images" class="mode-btn" title="Outline every image, and click images even where text covers them">Images</button>
           <button id="mode-add" class="mode-btn" title="Click anywhere on page to add text">Add Text</button>
         </div>
+        <button id="btn-add-image" class="btn btn-ghost hidden" title="Place a picture on this page">Add Image</button>
         <button id="btn-find" class="btn btn-ghost hidden" title="Find & Replace (Cmd/Ctrl+F)">Find & Replace</button>
       </div>
 
       <div class="topbar-right">
         <input type="file" id="file-input" accept="application/pdf,.pdf" hidden />
+        <input type="file" id="image-input" accept="image/*" hidden />
         <button id="btn-upload" class="btn btn-secondary">Open PDF</button>
         <button id="btn-sample" class="btn btn-secondary">Sample PDF</button>
         <button id="btn-undo" class="btn btn-ghost hidden" disabled title="Undo last applied save (Cmd/Ctrl+Z)">Undo</button>
@@ -98,6 +101,15 @@
       <button id="prop-delete" class="btn btn-danger-outline">Delete</button>
     </div>
 
+    <!-- Image Bar -->
+    <div id="image-bar" class="format-bar hidden">
+      <div class="format-group"><label>Image</label></div>
+      <button id="image-replace" class="btn btn-secondary btn-sm">Replace…</button>
+      <button id="image-delete" class="btn btn-danger-outline">Delete</button>
+      <div class="format-divider"></div>
+      <div class="format-group">Drag to move. Drag a corner to resize, or a side to stretch.</div>
+    </div>
+
     <!-- Main Content -->
     <main class="workspace" id="workspace">
       <!-- Empty State -->
@@ -105,11 +117,13 @@
         <div class="drop-zone" id="drop-zone">
           <div class="drop-icon">📄</div>
           <h1>Edit Text in Any PDF</h1>
-          <p>Drop a PDF file here, or click below to open one. Double-click any text to type directly on the page, or drag to reposition.</p>
+          <p>Drop a PDF file here, or click below to open one. Double-click any text to type directly on the page. Drag text or images to move them.</p>
           <div class="empty-actions">
             <button id="empty-upload" class="btn btn-primary btn-lg">Choose PDF File</button>
             <button id="empty-sample" class="btn btn-secondary btn-lg">Try Sample PDF</button>
           </div>
+          <p id="engine-status" class="engine-status" role="status">Getting the editor ready… The first visit downloads about 25 MB.</p>
+          <p class="privacy-note">Your PDF stays on this device. It is never uploaded.</p>
         </div>
       </div>
 
@@ -136,9 +150,22 @@
       <button id="zoom-in" class="zoom-btn" title="Zoom in">+</button>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <dialog id="password-dialog" class="dialog">
+      <form method="dialog">
+        <h2>Password needed</h2>
+        <p id="password-message"></p>
+        <input id="password-input" type="password" autocomplete="off" aria-label="PDF password" />
+        <p class="dialog-note">The edited copy you download won't have a password.</p>
+        <div class="dialog-actions">
+          <button type="button" id="password-cancel" class="btn btn-ghost">Cancel</button>
+          <button type="submit" value="open" class="btn btn-primary">Open PDF</button>
+        </div>
+      </form>
+    </dialog>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="static/app.js?v=3.0"></script>
 </body>
 </html>
